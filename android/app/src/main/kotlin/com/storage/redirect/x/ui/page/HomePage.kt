@@ -1,6 +1,8 @@
 package com.storage.redirect.x.ui.page
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,6 +35,7 @@ import com.storage.redirect.x.data.cache.HomeDataCache
 import com.storage.redirect.x.data.repository.ConfigRepository
 import com.storage.redirect.x.data.repository.ModuleRepository
 import com.storage.redirect.x.data.service.RootService
+import com.storage.redirect.x.data.service.BranchDaemon
 import com.storage.redirect.x.ui.component.ModuleStatus
 import com.storage.redirect.x.ui.component.PAGE_CONTENT_TOP_PADDING
 import com.storage.redirect.x.ui.component.PAGE_GROUP_GAP
@@ -75,15 +78,32 @@ fun HomePage(
     val configRepo = remember { ConfigRepository() }
     val scope = rememberCoroutineScope()
 
+    var branchAvailable by remember { mutableStateOf(false) }
+    var hostStatus by remember { mutableStateOf<String?>(null) }
+    var diagnostic by remember { mutableStateOf<String?>(null) }
+    var runtimeTarget by remember { mutableStateOf<Boolean?>(null) }
+    var isWorking by remember { mutableStateOf(false) }
     var isRestartDialogVisible by remember { mutableStateOf(false) }
     var isRestarting by remember { mutableStateOf(false) }
 
-    LaunchedEffect(isRestartDialogVisible) {
-        onMenuStateChange(isRestartDialogVisible)
+    val diagnosticExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { uri ->
+        if (uri != null) scope.launch {
+            isWorking = true
+            try {
+                val exported = BranchDaemon.exportDiagnosticArchive(context.contentResolver, uri)
+                Toast.makeText(context, if (exported) R.string.branch_export_done else R.string.branch_action_failed, Toast.LENGTH_SHORT).show()
+            } finally { isWorking = false }
+        }
+    }
+
+    LaunchedEffect(isRestartDialogVisible, runtimeTarget, diagnostic) {
+        onMenuStateChange(isRestartDialogVisible || runtimeTarget != null || diagnostic != null)
     }
 
     LaunchedEffect(Unit) {
         HomeDataCache.ensureLoaded(moduleRepo, configRepo, context.packageManager, context.packageName)
+        branchAvailable = BranchDaemon.isAvailable()
+        if (branchAvailable) hostStatus = moduleRepo.hostStatus()
         DeviceInfoCache.ensureLoaded()
         while (isActive) {
             delay(3000)
@@ -96,8 +116,7 @@ fun HomePage(
         scope.launch {
             isRestarting = true
             Toast.makeText(context, R.string.home_action_restart_media_running, Toast.LENGTH_SHORT).show()
-            val config = configRepo.load(0)
-            val isOk = RootService.restartMediaProvider(config.redirectApps)
+            val isOk = RootService.restartMediaProvider(if (branchAvailable) emptyList() else configRepo.load(0).redirectApps)
             isRestarting = false
             val msgRes = if (isOk) {
                 R.string.home_action_restart_media_success
@@ -141,7 +160,7 @@ fun HomePage(
             Spacer(Modifier.height(PAGE_GROUP_GAP))
 
             QuickActionsCard(
-                isRestartEnabled = isModuleInstalled && !isRestarting,
+                isRestartEnabled = isModuleInstalled && !isRestarting && !isWorking,
                 isModuleInstalled = isModuleInstalled,
                 onTemplatesClick = onTemplatesClick,
                 onLogsClick = onLogsClick,
@@ -150,12 +169,90 @@ fun HomePage(
 
             Spacer(Modifier.height(PAGE_GROUP_GAP))
 
+            if (branchAvailable) {
+                Card(modifier = Modifier.padding(horizontal = PAGE_HORIZONTAL_PADDING)) {
+                    val status = HomeDataCache.moduleStatus
+                    val shouldStart = status != ModuleStatus.INSTALLED
+                    ArrowPreference(
+                        title = stringResource(if (shouldStart) R.string.branch_start else R.string.branch_stop),
+                        enabled = !isWorking && !isRestarting && status in listOf(
+                            ModuleStatus.INSTALLED, ModuleStatus.DISABLED, ModuleStatus.NOT_RUNNING,
+                        ),
+                        onClick = { runtimeTarget = shouldStart },
+                    )
+                    val host = hostStatus
+                    val activeHost = host?.let { Regex("active pid=(\\d+) policies=(\\d+)").matchEntire(it) }
+                    BasicComponent(
+                        title = stringResource(R.string.branch_host),
+                        summary = when {
+                            host == "inactive" -> stringResource(R.string.branch_host_inactive)
+                            activeHost != null -> stringResource(R.string.branch_host_active, activeHost.groupValues[1], activeHost.groupValues[2])
+                            else -> stringResource(R.string.branch_host_unknown)
+                        },
+                    )
+                    ArrowPreference(
+                        title = stringResource(R.string.branch_export),
+                        summary = stringResource(R.string.branch_export_summary),
+                        enabled = !isWorking && !isRestarting,
+                        onClick = { diagnosticExport.launch("storage-redirect-x-logs-${System.currentTimeMillis()}.tar.gz") },
+                    )
+                    ArrowPreference(
+                        title = stringResource(R.string.branch_doctor),
+                        enabled = !isWorking && !isRestarting,
+                        onClick = {
+                            scope.launch {
+                                isWorking = true
+                                try {
+                                    diagnostic = moduleRepo.doctor()
+                                    hostStatus = moduleRepo.hostStatus()
+                                } finally { isWorking = false }
+                            }
+                        },
+                    )
+                }
+                Spacer(Modifier.height(PAGE_GROUP_GAP))
+            }
             DeviceInfoCard()
 
             Spacer(Modifier.height(PAGE_GROUP_GAP + bottomInnerPadding))
         }
     }
 
+    val target = runtimeTarget
+    WindowDialog(
+        show = target != null,
+        title = stringResource(if (target == false) R.string.branch_stop else R.string.branch_start),
+        onDismissRequest = { runtimeTarget = null },
+    ) {
+        Column {
+            Text(text = stringResource(R.string.branch_runtime_confirm))
+            TextButton(text = stringResource(R.string.common_ok), onClick = {
+                val enable = target ?: return@TextButton
+                runtimeTarget = null
+                scope.launch {
+                    isWorking = true
+                    try {
+                        val ok = moduleRepo.setRuntimeEnabled(enable)
+                        HomeDataCache.ensureLoaded(moduleRepo, configRepo, context.packageManager, context.packageName, forceReload = true)
+                        hostStatus = moduleRepo.hostStatus()
+                        Toast.makeText(context, if (ok) R.string.branch_action_done else R.string.branch_action_failed, Toast.LENGTH_SHORT).show()
+                    } finally { isWorking = false }
+                }
+            })
+        }
+    }
+    WindowDialog(
+        show = diagnostic != null,
+        title = stringResource(R.string.branch_doctor),
+        onDismissRequest = { diagnostic = null },
+    ) {
+        Column {
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                Text(diagnostic.orEmpty(), modifier = Modifier.height(260.dp).verticalScroll(rememberScrollState()))
+            }
+            TextButton(text = stringResource(R.string.common_ok), onClick = { diagnostic = null })
+        }
+    }
     WindowDialog(
         show = isRestartDialogVisible,
         title = stringResource(R.string.home_action_restart_media_confirm_title),

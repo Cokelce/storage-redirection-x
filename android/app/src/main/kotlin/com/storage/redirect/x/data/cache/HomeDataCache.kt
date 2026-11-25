@@ -4,7 +4,7 @@ import android.content.pm.PackageManager
 import androidx.compose.runtime.getValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.storage.redirect.x.data.model.RedirectConfig
@@ -29,7 +29,7 @@ object HomeDataCache {
         private set
     var redirectedAppsCount by mutableStateOf("--")
         private set
-    var redirectCount by mutableIntStateOf(0)
+    var redirectCount by mutableLongStateOf(0)
         private set
 
     // 从 SharedPreferences 同步恢复上次缓存的值
@@ -42,7 +42,8 @@ object HomeDataCache {
         if (cachedApps.isNotEmpty()) {
             redirectedAppsCount = cachedApps
         }
-        redirectCount = AppPreferences.getInt(KEY_REDIRECT_COUNT)
+        redirectCount = AppPreferences.getString(KEY_REDIRECT_COUNT + "_long").toLongOrNull()
+            ?: AppPreferences.getInt(KEY_REDIRECT_COUNT).toLong()
         val cachedVersion = AppPreferences.getString(KEY_MODULE_VERSION)
         if (cachedVersion.isNotEmpty()) {
             moduleVersion = cachedVersion
@@ -79,7 +80,7 @@ object HomeDataCache {
         AppPreferences.put(KEY_MODULE_STATUS, moduleStatus.ordinal)
         AppPreferences.put(KEY_MODULE_VERSION, moduleVersion)
         AppPreferences.put(KEY_REDIRECT_APPS, redirectedAppsCount)
-        AppPreferences.put(KEY_REDIRECT_COUNT, redirectCount)
+        AppPreferences.put(KEY_REDIRECT_COUNT + "_long", redirectCount.toString())
 
         loaded = true
     }
@@ -89,7 +90,7 @@ object HomeDataCache {
         val count = moduleRepo.loadRedirectCount()
         if (count != redirectCount) {
             redirectCount = count
-            AppPreferences.put(KEY_REDIRECT_COUNT, count)
+            AppPreferences.put(KEY_REDIRECT_COUNT + "_long", count.toString())
         }
     }
 }

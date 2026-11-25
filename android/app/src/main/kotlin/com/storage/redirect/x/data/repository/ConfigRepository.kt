@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.storage.redirect.x.data.model.AppRedirectConfig
 import com.storage.redirect.x.data.model.RedirectConfig
+import com.storage.redirect.x.data.service.BranchDaemon
 import com.storage.redirect.x.data.service.MonitorService
 import com.storage.redirect.x.data.service.RootService
 import com.storage.redirect.x.util.Logger
@@ -146,6 +147,7 @@ class ConfigRepository {
     private suspend fun archiveAppConfigFiles(packageName: String, backupDir: String): Boolean {
         val path = Paths.appConfigFile(packageName)
         if (!RootService.runCommand("mv '$path' '$backupDir/$packageName.removed.json'").isSuccess) return false
+        if (BranchDaemon.isAvailable()) return true
         val sharedPath = Paths.sharedAppConfigFile(packageName)
         return RootService.runCommand(
             "if [ -e '$sharedPath' ]; then mv '$sharedPath' '$backupDir/$packageName.shared.removed.json'; fi"
@@ -170,19 +172,22 @@ class ConfigRepository {
 
     // 读取全局配置，字段缺失时走保守默认
     private suspend fun readGlobalConfig(): GlobalConfig {
+        val branch = BranchDaemon.isAvailable()
+        val defaults = GlobalConfig(isFileMonitorEnabled = !branch, isFuseFixerEnabled = branch)
         val content = RootService.readFile(Paths.GLOBAL_CONFIG_FILE)
-        if (content.isNullOrBlank()) return GlobalConfig()
+        if (content.isNullOrBlank()) return defaults
         return try {
             val json = JsonParser.parseString(content).asJsonObject
             GlobalConfig(
-                isFileMonitorEnabled = json.get("file_monitor_enabled")?.asBoolean ?: true,
-                isFuseFixerEnabled = json.get("fuse_fixer_enabled")?.asBoolean ?: false,
+                isFileMonitorEnabled = readBoolean(json, "file_monitor_enabled") ?: defaults.isFileMonitorEnabled,
+                isFuseFixerEnabled = readBoolean(json, if (branch) "fuse_fix_enabled" else "fuse_fixer_enabled")
+                    ?: defaults.isFuseFixerEnabled,
                 fileMonitorRetentionSeconds =
                     json.get("file_monitor_retention_seconds")?.asLong?.takeIf { it >= 0 }
                         ?: 604800L,
             )
         } catch (_: Exception) {
-            GlobalConfig()
+            defaults
         }
     }
 
@@ -249,6 +254,7 @@ class ConfigRepository {
             if (!ensureConfigDir()) {
                 return@withLock false
             }
+            val branch = BranchDaemon.isAvailable()
             val existing = RootService.readFile(Paths.GLOBAL_CONFIG_FILE)
             val globalJson = try {
                 updateGlobalConfig(
@@ -256,6 +262,7 @@ class ConfigRepository {
                     isFileMonitorEnabled,
                     isFuseFixerEnabled,
                     retentionSeconds,
+                    branch,
                 )
             } catch (error: RuntimeException) {
                 Logger.error("Parse global config failed", error)
@@ -270,7 +277,7 @@ class ConfigRepository {
                         )
                         .isSuccess
             if (isSaved) {
-                mirrorSharedFile(Paths.SHARED_CONFIG_DIR, Paths.SHARED_GLOBAL_CONFIG_FILE, content)
+                if (!branch) mirrorSharedFile(Paths.SHARED_CONFIG_DIR, Paths.SHARED_GLOBAL_CONFIG_FILE, content)
                 if (isFileMonitorEnabled != null || retentionSeconds != null) {
                     val isApplied = MonitorService.reloadPolicy()
                     if (!isApplied) return@withLock false
@@ -305,7 +312,7 @@ class ConfigRepository {
                 JsonObject()
             }
         } catch (_: Exception) {
-            JsonObject()
+            return false
         }
 
         mergedJson.remove("package")
@@ -313,7 +320,12 @@ class ConfigRepository {
         mergedJson.remove("allowed_real_paths")
 
         val usersObj = mergedJson.getAsJsonObject("users") ?: JsonObject()
-        usersObj.add(userId.toString(), config.toUserJson())
+        val userKey = userId.toString()
+        val user = usersObj.getAsJsonObject(userKey) ?: JsonObject()
+        // Replace only fields this editor owns, including removal of lists cleared in the UI.
+        listOf("enabled", "allowed_real_paths", "path_mappings").forEach(user::remove)
+        config.toUserJson().entrySet().forEach { (key, value) -> user.add(key, value) }
+        usersObj.add(userKey, user)
         mergedJson.add("users", usersObj)
 
         return writeAppConfigJson(config.packageName, mergedJson)
@@ -322,8 +334,12 @@ class ConfigRepository {
     private suspend fun writeAppConfigJson(packageName: String, json: JsonObject): Boolean {
         val path = Paths.appConfigFile(packageName)
         val content = gson.toJson(json) + "\n"
-        val isSaved = RootService.writeFile(path, content)
-        if (isSaved) {
+        val branch = BranchDaemon.isAvailable()
+        val temporary = "$path.manager.tmp"
+        val isSaved = RootService.writeFile(temporary, content) && RootService.runCommand(
+            "chmod 644 '$temporary' && mv -f '$temporary' '$path'"
+        ).isSuccess
+        if (isSaved && !branch) {
             mirrorSharedFile(
                 Paths.SHARED_APPS_CONFIG_DIR,
                 Paths.sharedAppConfigFile(packageName),
@@ -367,19 +383,25 @@ class ConfigRepository {
             monitorEnabledState.value = isEnabled
         }
 
+        private fun readBoolean(json: JsonObject, key: String): Boolean? =
+            json.get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean
+
         internal fun updateGlobalConfig(
             existing: String?,
             isMonitorEnabled: Boolean? = null,
             isFuseFixerEnabled: Boolean? = null,
             retentionSeconds: Long? = null,
+            branch: Boolean = false,
         ): JsonObject {
             val json = if (existing.isNullOrBlank()) JsonObject() else JsonParser.parseString(existing).asJsonObject
-            if (isMonitorEnabled != null || !json.has("file_monitor_enabled")) {
-                json.addProperty("file_monitor_enabled", isMonitorEnabled ?: true)
+            if (isMonitorEnabled != null || readBoolean(json, "file_monitor_enabled") == null) {
+                json.addProperty("file_monitor_enabled", isMonitorEnabled ?: !branch)
             }
-            if (isFuseFixerEnabled != null || !json.has("fuse_fixer_enabled")) {
-                json.addProperty("fuse_fixer_enabled", isFuseFixerEnabled ?: false)
+            val fuseKey = if (branch) "fuse_fix_enabled" else "fuse_fixer_enabled"
+            if (isFuseFixerEnabled != null || readBoolean(json, fuseKey) == null) {
+                json.addProperty(fuseKey, isFuseFixerEnabled ?: branch)
             }
+            if (branch) json.addProperty("storage_backend_mode", "auto")
             if (retentionSeconds != null) json.addProperty("file_monitor_retention_seconds", retentionSeconds)
             return json
         }

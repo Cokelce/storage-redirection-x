@@ -10,6 +10,7 @@ import com.storage.redirect.x.data.repository.ConfigRepository
 import com.storage.redirect.x.data.repository.RestoreResult
 import com.storage.redirect.x.data.service.MonitorService
 import com.storage.redirect.x.data.service.RootService
+import com.storage.redirect.x.data.service.BranchDaemon
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,6 +26,7 @@ data class SettingsUiState(
     val isWorking: Boolean = false,
     val isFuseFixerEnabled: Boolean = false,
     val isFileMonitorEnabled: Boolean = true,
+    val supportsTimeRetention: Boolean = false,
     val fileMonitorRetentionSeconds: Long = 604800L,
 )
 
@@ -63,8 +65,10 @@ class SettingsViewModel(
             if (hasRoot) {
                 refreshFuseFixerEnabled()
                 configRepo.readFileMonitorEnabled()
-                val retention = configRepo.readFileMonitorRetention()
-                _uiState.update { it.copy(fileMonitorRetentionSeconds = retention) }
+                if (!BranchDaemon.isAvailable()) {
+                    val retention = configRepo.readFileMonitorRetention()
+                    _uiState.update { it.copy(supportsTimeRetention = true, fileMonitorRetentionSeconds = retention) }
+                } else _uiState.update { it.copy(supportsTimeRetention = false) }
             }
         }
     }

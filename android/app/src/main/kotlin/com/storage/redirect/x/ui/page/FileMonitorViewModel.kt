@@ -75,8 +75,8 @@ class FileMonitorViewModel(
                     lostRecords = page.lost,
                     writeErrors = page.writeErrors,
                     hasLoadError = false,
-                    isDaemonStale = page.daemonUpdatedMs == 0L ||
-                        System.currentTimeMillis() - page.daemonUpdatedMs > 15000,
+                    isDaemonStale = page.hasDaemonHeartbeat && (page.daemonUpdatedMs == 0L ||
+                        System.currentTimeMillis() - page.daemonUpdatedMs > 15000),
                 )
             }
         }
@@ -85,7 +85,10 @@ class FileMonitorViewModel(
     fun clear() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
-            monitorRepo.clear()
+            if (!monitorRepo.clear()) {
+                _uiState.update { it.copy(isLoading = false, hasLoadError = true) }
+                return@launch
+            }
             before = 0L
             refresh(isSilent = false)
         }

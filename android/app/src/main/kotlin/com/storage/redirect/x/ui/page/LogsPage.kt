@@ -122,7 +122,11 @@ fun LogsPage(onBack: () -> Unit, bottomInnerPadding: Dp = 0.dp) {
         }
     }
 
-    LaunchedEffect(Unit) { loadLogs() }
+    var canClear by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        canClear = logRepo.canClear()
+        loadLogs()
+    }
 
     // 过滤后的日志
     val filteredLines = remember(logLines, filterQuery) {
@@ -156,7 +160,7 @@ fun LogsPage(onBack: () -> Unit, bottomInnerPadding: Dp = 0.dp) {
                                     }
                                 }
                             },
-                            enabled = !isLoading,
+                            enabled = !isLoading && canClear,
                         ) {
                             Icon(AppIcons.Delete, contentDescription = stringResource(R.string.logs_clear))
                         }

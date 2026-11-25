@@ -1,0 +1,17 @@
+<resources>
+    <string name="home_module_reboot_required">需要重启</string>
+    <string name="home_module_reboot_required_hint">重启设备以加载已安装的模块。</string>
+    <string name="branch_start">启动模块运行时</string>
+    <string name="branch_stop">停止模块运行时</string>
+    <string name="branch_host">共享 FUSE 宿主</string>
+    <string name="branch_host_inactive">未运行</string>
+    <string name="branch_host_active">运行中 · PID %1$s · %2$s 条策略</string>
+    <string name="branch_host_unknown">无法读取状态</string>
+    <string name="branch_doctor">挂载诊断（doctor）</string>
+    <string name="branch_runtime_confirm">此操作会改变模块状态，并可能短暂中断存储访问。</string>
+    <string name="branch_action_done">运行时命令已执行</string>
+    <string name="branch_action_failed">运行时命令执行失败</string>
+    <string name="branch_export">导出诊断归档</string>
+    <string name="branch_export_summary">含模块配置、路径和崩溃日志。请自行选择保存位置。</string>
+    <string name="branch_export_done">已保存诊断归档</string>
+</resources>

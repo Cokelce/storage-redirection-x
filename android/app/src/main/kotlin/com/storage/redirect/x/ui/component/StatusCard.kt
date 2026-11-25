@@ -37,7 +37,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
 import top.yukonga.miuix.kmp.theme.MiuixTheme.isDynamicColor
 
 // 模块状态
-enum class ModuleStatus { LOADING, INSTALLED, DISABLED, NOT_RUNNING, NOT_INSTALLED }
+enum class ModuleStatus { LOADING, INSTALLED, DISABLED, NOT_RUNNING, NOT_INSTALLED, REBOOT_REQUIRED }
 
 // 模块状态卡：状态头部 + 统计行；已激活绿色，未激活黄色，未安装红色，加载中灰色
 @Composable
@@ -45,7 +45,7 @@ fun StatusCard(
     status: ModuleStatus,
     version: String,
     redirectedAppsCount: String,
-    redirectCount: Int,
+    redirectCount: Long,
     modifier: Modifier = Modifier,
     themeMode: Int = 0,
 ) {
@@ -54,6 +54,7 @@ fun StatusCard(
         ModuleStatus.INSTALLED -> stringResource(R.string.home_module_installed)
         ModuleStatus.DISABLED -> stringResource(R.string.home_module_disabled)
         ModuleStatus.NOT_RUNNING -> stringResource(R.string.home_module_not_running)
+        ModuleStatus.REBOOT_REQUIRED -> stringResource(R.string.home_module_reboot_required)
         ModuleStatus.NOT_INSTALLED -> stringResource(R.string.home_module_not_installed)
         ModuleStatus.LOADING -> stringResource(R.string.common_loading)
     }
@@ -61,12 +62,13 @@ fun StatusCard(
         ModuleStatus.INSTALLED -> stringResource(R.string.home_version_value, version)
         ModuleStatus.DISABLED -> stringResource(R.string.home_module_disabled_hint)
         ModuleStatus.NOT_RUNNING -> stringResource(R.string.home_module_not_running_hint)
+        ModuleStatus.REBOOT_REQUIRED -> stringResource(R.string.home_module_reboot_required_hint)
         ModuleStatus.NOT_INSTALLED -> stringResource(R.string.home_module_not_installed_hint)
         ModuleStatus.LOADING -> stringResource(R.string.common_loading)
     }
     val icon = when (status) {
         ModuleStatus.INSTALLED -> AppIcons.CheckCircle
-        ModuleStatus.DISABLED, ModuleStatus.NOT_RUNNING -> AppIcons.Warning
+        ModuleStatus.DISABLED, ModuleStatus.NOT_RUNNING, ModuleStatus.REBOOT_REQUIRED -> AppIcons.Warning
         ModuleStatus.NOT_INSTALLED -> AppIcons.Warning
         ModuleStatus.LOADING -> AppIcons.Pending
     }
@@ -163,7 +165,7 @@ private fun statusPalette(status: ModuleStatus, isDark: Boolean): StatusPalette 
             accent = if (isDark) Color(0xFF3CCB6C) else Color(0xFF1FAF54),
         )
     }
-    ModuleStatus.DISABLED, ModuleStatus.NOT_RUNNING -> if (isDynamicColor) {
+    ModuleStatus.DISABLED, ModuleStatus.NOT_RUNNING, ModuleStatus.REBOOT_REQUIRED -> if (isDynamicColor) {
         StatusPalette(colorScheme.tertiaryContainer, STATUS_WARNING_COLOR)
     } else {
         StatusPalette(

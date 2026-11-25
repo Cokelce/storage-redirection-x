@@ -3,6 +3,9 @@ package com.storage.redirect.x.data.service
 import android.util.Base64
 import com.storage.redirect.x.BuildConfig
 import com.storage.redirect.x.util.Logger
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -40,6 +43,7 @@ object RootService {
 
     // MediaProvider 一重启，正在运行的重定向 app 里的 FUSE 就失效了，得让它们冷启动重建挂载
     suspend fun restartMediaProvider(redirectApps: List<String> = emptyList()): Boolean {
+        if (BranchDaemon.isAvailable()) return BranchDaemon.execute(BranchDaemon.Action.REMOUNT).isSuccess
         val runningApps = filterRunningApps(redirectApps.filter { isSafePackageName(it) })
 
         val mediaStop = listOf(
@@ -103,13 +107,18 @@ object RootService {
     suspend fun runCommand(command: String): CommandResult = withContext(Dispatchers.IO) {
         try {
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
-            val stdout = process.inputStream.bufferedReader().readText()
-            val stderr = process.errorStream.bufferedReader().readText()
+            process.outputStream.close()
+            val (stdout, stderr) = coroutineScope {
+                val errorOutput = async { process.errorStream.bufferedReader().use { it.readText() } }
+                process.inputStream.bufferedReader().use { it.readText() } to errorOutput.await()
+            }
             val exitCode = process.waitFor()
             if (exitCode != 0) {
                 Logger.warn("Command failed [$exitCode]: $command | stderr=$stderr")
             }
             CommandResult(exitCode, stdout, stderr)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Logger.error("Command error: $command | ${e.message}")
             CommandResult(-1, "", e.message ?: "")

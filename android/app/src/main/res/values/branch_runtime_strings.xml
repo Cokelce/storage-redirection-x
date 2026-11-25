@@ -1,0 +1,17 @@
+<resources>
+    <string name="home_module_reboot_required">Reboot required</string>
+    <string name="home_module_reboot_required_hint">Reboot to load the installed module.</string>
+    <string name="branch_start">Start module runtime</string>
+    <string name="branch_stop">Stop module runtime</string>
+    <string name="branch_host">Shared FUSE host</string>
+    <string name="branch_host_inactive">Inactive</string>
+    <string name="branch_host_active">Active · PID %1$s · %2$s policies</string>
+    <string name="branch_host_unknown">Status unavailable</string>
+    <string name="branch_doctor">Check mounts (doctor)</string>
+    <string name="branch_runtime_confirm">This changes the module status and may interrupt storage access briefly.</string>
+    <string name="branch_action_done">Runtime command completed</string>
+    <string name="branch_action_failed">Runtime command failed</string>
+    <string name="branch_export">Export diagnostic archive</string>
+    <string name="branch_export_summary">Includes module config, paths and crash logs. Choose where to save it.</string>
+    <string name="branch_export_done">Diagnostic archive saved</string>
+</resources>

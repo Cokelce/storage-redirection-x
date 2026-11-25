@@ -237,7 +237,7 @@ private fun SettingsPageMiuix(
                     enabled = canOperateRoot,
                     onCheckedChange = settingsViewModel::setFileMonitorEnabled,
                 )
-                OverlayDropdownPreference(
+                if (uiState.supportsTimeRetention) OverlayDropdownPreference(
                     title = stringResource(R.string.file_monitor_retention),
                     startAction = { PreferenceIcon(AppIcons.TimeDuration, isEnabled = canOperateRoot) },
                     items = listOf(
