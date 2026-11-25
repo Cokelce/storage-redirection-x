@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -136,20 +137,20 @@ internal fun AppsPageMiuix(
                     onExpandedChange = {},
                     modifier = Modifier.fillMaxWidth(),
                 ) {}
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(12.dp))
             }
         },
     ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val topPadding = innerPadding.calculateTopPadding()
             if (data.isLoading) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = topPadding),
+                    contentPadding = PaddingValues(top = topPadding, bottom = listBottomPadding),
                     userScrollEnabled = false,
                 ) {
                     item { SmallTitle(text = stringResource(R.string.apps_title)) }
-                    items(8) {
+                    items(((maxHeight - topPadding - listBottomPadding).value / 64f).toInt().coerceIn(1, 40) + 1) {
                         SkeletonListItem()
                     }
                 }
@@ -332,7 +333,11 @@ private fun NormalTopBarMiuix(
                 }
             }
             Box {
-                IconButton(onClick = { dialogs.showFilterMenu.value = true }) {
+                var showSortOptions by remember { mutableStateOf(false) }
+                IconButton(onClick = {
+                    showSortOptions = false
+                    dialogs.showFilterMenu.value = true
+                }) {
                     Icon(AppIcons.More, contentDescription = stringResource(R.string.apps_filter))
                 }
                 OverlayListPopup(
@@ -342,38 +347,45 @@ private fun NormalTopBarMiuix(
                     onDismissRequest = { dialogs.showFilterMenu.value = false },
                 ) {
                     ListPopupColumn {
-                        DropdownImpl(
-                            text = stringResource(R.string.apps_sort_by_name),
-                            optionSize = 4,
-                            isSelected = data.isSortByName,
-                            index = 0,
-                            dropdownColors = DropdownDefaults.dropdownColors(),
-                            onSelectedIndexChange = { actions.onSortByName() },
-                        )
-                        DropdownImpl(
-                            text = stringResource(R.string.apps_sort_by_install_time),
-                            optionSize = 4,
-                            isSelected = !data.isSortByName,
-                            index = 1,
-                            dropdownColors = DropdownDefaults.dropdownColors(),
-                            onSelectedIndexChange = { actions.onSortByInstallTime() },
-                        )
-                        DropdownImpl(
-                            text = stringResource(R.string.apps_show_system_apps),
-                            optionSize = 4,
-                            isSelected = data.showSystemApps,
-                            index = 2,
-                            dropdownColors = DropdownDefaults.dropdownColors(),
-                            onSelectedIndexChange = { actions.onToggleSystemApps() },
-                        )
-                        DropdownImpl(
-                            text = stringResource(R.string.apps_redirected_first),
-                            optionSize = 4,
-                            isSelected = data.redirectedFirst,
-                            index = 3,
-                            dropdownColors = DropdownDefaults.dropdownColors(),
-                            onSelectedIndexChange = { actions.onToggleRedirectedFirst() },
-                        )
+                        if (showSortOptions) {
+                            DropdownImpl(
+                                text = stringResource(R.string.port_sort_options),
+                                optionSize = 3, isSelected = false, index = 0,
+                                dropdownColors = DropdownDefaults.dropdownColors(),
+                                onSelectedIndexChange = { showSortOptions = false },
+                            )
+                            DropdownImpl(
+                                text = stringResource(R.string.apps_sort_by_name),
+                                optionSize = 3, isSelected = data.isSortByName, index = 1,
+                                dropdownColors = DropdownDefaults.dropdownColors(),
+                                onSelectedIndexChange = { actions.onSortByName() },
+                            )
+                            DropdownImpl(
+                                text = stringResource(R.string.apps_sort_by_install_time),
+                                optionSize = 3, isSelected = !data.isSortByName, index = 2,
+                                dropdownColors = DropdownDefaults.dropdownColors(),
+                                onSelectedIndexChange = { actions.onSortByInstallTime() },
+                            )
+                        } else {
+                            DropdownImpl(
+                                text = stringResource(R.string.port_sort_options),
+                                optionSize = 3, isSelected = false, index = 0,
+                                dropdownColors = DropdownDefaults.dropdownColors(),
+                                onSelectedIndexChange = { showSortOptions = true },
+                            )
+                            DropdownImpl(
+                                text = stringResource(R.string.apps_show_system_apps),
+                                optionSize = 3, isSelected = data.showSystemApps, index = 1,
+                                dropdownColors = DropdownDefaults.dropdownColors(),
+                                onSelectedIndexChange = { actions.onToggleSystemApps() },
+                            )
+                            DropdownImpl(
+                                text = stringResource(R.string.apps_redirected_first),
+                                optionSize = 3, isSelected = data.redirectedFirst, index = 2,
+                                dropdownColors = DropdownDefaults.dropdownColors(),
+                                onSelectedIndexChange = { actions.onToggleRedirectedFirst() },
+                            )
+                        }
                     }
                 }
             }

@@ -14,4 +14,5 @@
     <string name="branch_export">导出诊断归档</string>
     <string name="branch_export_summary">含模块配置、路径和崩溃日志。请自行选择保存位置。</string>
     <string name="branch_export_done">已保存诊断归档</string>
+    <string name="port_sort_options">排序方式</string>
 </resources>

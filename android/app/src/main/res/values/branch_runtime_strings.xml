@@ -14,4 +14,5 @@
     <string name="branch_export">Export diagnostic archive</string>
     <string name="branch_export_summary">Includes module config, paths and crash logs. Choose where to save it.</string>
     <string name="branch_export_done">Diagnostic archive saved</string>
+    <string name="port_sort_options">Sort options</string>
 </resources>
