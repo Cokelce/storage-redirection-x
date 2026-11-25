@@ -1,0 +1,108 @@
+allow zygote adb_data_file dir search
+allow zygote adb_data_file dir open
+allow zygote adb_data_file dir read
+allow zygote adb_data_file dir getattr
+allow zygote adb_data_file file open
+allow zygote adb_data_file file read
+allow zygote adb_data_file file getattr
+
+allow zygote shell_data_file dir search
+allow zygote shell_data_file dir open
+allow zygote shell_data_file dir read
+allow zygote shell_data_file dir getattr
+allow zygote shell_data_file file open
+allow zygote shell_data_file file read
+allow zygote shell_data_file file getattr
+allow zygote shell_data_file dir write
+allow zygote shell_data_file dir add_name
+allow zygote shell_data_file dir remove_name
+allow zygote shell_data_file file write
+allow zygote shell_data_file file append
+allow zygote shell_data_file file create
+allow zygote shell_data_file file unlink
+
+allow appdomain adb_data_file dir search
+allow appdomain adb_data_file dir open
+allow appdomain adb_data_file dir read
+allow appdomain adb_data_file dir getattr
+allow appdomain adb_data_file file open
+allow appdomain adb_data_file file read
+allow appdomain adb_data_file file getattr
+
+allow appdomain shell_data_file dir search
+allow appdomain shell_data_file dir open
+allow appdomain shell_data_file dir read
+allow appdomain shell_data_file dir getattr
+allow appdomain shell_data_file dir write
+allow appdomain shell_data_file dir add_name
+allow appdomain shell_data_file dir remove_name
+allow appdomain shell_data_file file open
+allow appdomain shell_data_file file read
+allow appdomain shell_data_file file write
+allow appdomain shell_data_file file append
+allow appdomain shell_data_file file getattr
+allow appdomain shell_data_file file create
+allow appdomain shell_data_file file unlink
+
+# SQLite probes F2FS features on database files. Android's FUSE layer can
+# otherwise deny the specific ioctl for app processes that access allowed
+# Android/media database paths owned by another enabled app.
+allow appdomain fuse file ioctl
+allowxperm appdomain fuse file ioctl { 0xf50c }
+
+allow system_server shell_data_file dir search
+allow system_server shell_data_file dir open
+allow system_server shell_data_file dir read
+allow system_server shell_data_file dir getattr
+allow system_server shell_data_file dir write
+allow system_server shell_data_file dir add_name
+allow system_server shell_data_file dir remove_name
+allow system_server shell_data_file sock_file { create getattr setattr unlink read write }
+allow magisk system_server unix_stream_socket connectto
+allow su system_server unix_stream_socket connectto
+allow ksu system_server unix_stream_socket connectto
+# KSU 的模块服务在 root 域执行；重启后模块文件仍标记为 adb_data_file，因此需要允许执行 daemon。
+allow ksu adb_data_file dir { search open read getattr }
+allow ksu adb_data_file file { open read getattr execute execute_no_trans }
+allow system_server shell_data_file file open
+allow system_server shell_data_file file read
+allow system_server shell_data_file file write
+allow system_server shell_data_file file append
+allow system_server shell_data_file file getattr
+allow system_server shell_data_file file create
+
+# Native logs use an abstract datagram socket owned by the root daemon.
+allow zygote magisk unix_dgram_socket sendto
+allow appdomain magisk unix_dgram_socket sendto
+allow mediaprovider magisk unix_dgram_socket sendto
+allow mediaprovider_app magisk unix_dgram_socket sendto
+allow system_server magisk unix_dgram_socket sendto
+allow magisk magisk unix_dgram_socket sendto
+allow zygote su unix_dgram_socket sendto
+allow appdomain su unix_dgram_socket sendto
+allow mediaprovider su unix_dgram_socket sendto
+allow mediaprovider_app su unix_dgram_socket sendto
+allow system_server su unix_dgram_socket sendto
+allow su su unix_dgram_socket sendto
+allow zygote ksu unix_dgram_socket sendto
+allow appdomain ksu unix_dgram_socket sendto
+allow mediaprovider ksu unix_dgram_socket sendto
+allow mediaprovider_app ksu unix_dgram_socket sendto
+allow system_server ksu unix_dgram_socket sendto
+allow ksu ksu unix_dgram_socket sendto
+
+# 身份询问的回包方向：MediaProvider 等决策进程发出询问后，daemon 需要按发送方地址
+# 回一个 datagram。只有 sendto 单向权限时询问能发出、回包被拒，决策侧就只能一直
+# 落到「身份未解析」。范围限定在既有日志通道的同一批域。
+allow magisk mediaprovider unix_dgram_socket sendto
+allow magisk mediaprovider_app unix_dgram_socket sendto
+allow magisk appdomain unix_dgram_socket sendto
+allow magisk isolated_app unix_dgram_socket sendto
+allow su mediaprovider unix_dgram_socket sendto
+allow su mediaprovider_app unix_dgram_socket sendto
+allow su appdomain unix_dgram_socket sendto
+allow su isolated_app unix_dgram_socket sendto
+allow ksu mediaprovider unix_dgram_socket sendto
+allow ksu mediaprovider_app unix_dgram_socket sendto
+allow ksu appdomain unix_dgram_socket sendto
+allow ksu isolated_app unix_dgram_socket sendto

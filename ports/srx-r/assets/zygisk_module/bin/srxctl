@@ -1,0 +1,548 @@
+#!/system/bin/sh
+
+MODDIR="/data/adb/modules/storage.redirect.x"
+CONFIG_DIR="$MODDIR/config"
+APPS_DIR="$CONFIG_DIR/apps"
+LOGS_DIR="$MODDIR/logs"
+MONITOR_CLEAR_ACK_FILE="/data/adb/storage.redirect.x/.file_monitor.clear.ok"
+RUNTIME_DISABLE_FILE="$MODDIR/.runtime_disabled"
+DAEMON_PID_FILE="$LOGS_DIR/.srx_daemon.pid"
+BOOT_OK_FILE="$MODDIR/.boot_ok"
+BOOT_MODULE_VERSION_FILE="$MODDIR/.boot_module_version"
+PENDING_MODULE_DIR="/data/adb/modules_update/storage.redirect.x"
+BOOT_PENDING_FILE="$MODDIR/.boot_pending"
+HOT_RELOAD_REQUEST_FILE="$LOGS_DIR/.media_provider_hot_reload.request"
+HOT_RELOAD_ACK_FILE="$LOGS_DIR/.media_provider_hot_reload.ack"
+RUNNING_LOG_FILE="$LOGS_DIR/running.log"
+
+log_ctl() {
+  log -p i -t SRXCTL "$*" 2>/dev/null
+}
+
+# 重挂/热重载失败原因的机器可读输出：stdout 供管理器 APP 解析，
+# stderr 供 WebUI exec 在非零退出码的拒绝错误信息里携带同一令牌。
+remount_fail_reason() {
+  printf 'remount_reason=%s\n' "$1"
+  printf 'remount_reason=%s\n' "$1" >&2
+}
+
+stop_pid_file() {
+  pid_file="$1"
+  [ -f "$pid_file" ] || return 0
+  pid=$(cat "$pid_file" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null
+    wait_until_dead "$pid" 4 25000 || kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$pid_file"
+}
+
+wait_until_dead() {
+  pid="$1"
+  attempts="${2:-10}"
+  delay_us="${3:-100000}"
+  [ -n "$pid" ] || return 0
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    usleep "$delay_us" 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+run_bounded() {
+  seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" "$@" >/dev/null 2>&1 || true
+    return 0
+  fi
+  "$@" >/dev/null 2>&1 &
+  pid=$!
+  i=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$i" -ge 10 ]; then
+      kill -9 "$pid" 2>/dev/null || true
+      break
+    fi
+    usleep 100000 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
+}
+
+stop_collectors() {
+  for pid_file in \
+    "$LOGS_DIR/.monitor_collector.pid" \
+    "$LOGS_DIR/.config_event_collector.pid" \
+    "$LOGS_DIR/.package_event_collector.pid" \
+    "$LOGS_DIR/.running_collector.pid" \
+    "$LOGS_DIR/.media_state_collector.pid" \
+    "$LOGS_DIR/.app_status_collector.pid" \
+    "$LOGS_DIR/.app_status_snapshot.pid" \
+    "$LOGS_DIR/.stats_collector.pid"; do
+    stop_pid_file "$pid_file"
+  done
+}
+
+configured_packages() {
+  [ -d "$APPS_DIR" ] || return 0
+  for config_file in "$APPS_DIR"/*.json; do
+    [ -f "$config_file" ] || continue
+    basename "$config_file" .json
+  done
+}
+
+media_provider_packages() {
+  pm list packages 2>/dev/null | sed -n 's/^package://p' | grep -E '^(com\.android\.providers\.media|com\.android\.providers\.media\.module|com\.google\.android\.providers\.media\.module)$'
+}
+
+protected_package() {
+  case "$1" in
+    com.storage.redirect.x|com.topjohnwu.magisk|io.github.huskydg.magisk|io.github.vvb2060.magisk|me.weishu.kernelsu|me.weishu.kernelsu.next|io.github.rifsxd.ksunext|com.sukisu.ultra|me.bmax.apatch|me.garfieldhan.apatch.next|io.github.a13e300.ksuwebui|com.dergoogler.mmrl)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+media_provider_pids() {
+  pidof com.android.providers.media.module com.google.android.providers.media.module com.android.providers.media 2>/dev/null
+}
+
+wake_media_provider() {
+  run_bounded 1 content query --uri content://media/external/file --projection _id --limit 1 &
+  run_bounded 1 content query --uri content://media/internal/file --projection _id --limit 1 &
+}
+
+wait_for_media_provider_start() {
+  attempts="${1:-50}"
+  delay_us="${2:-100000}"
+  previous_pids="$3"
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    current_pids=$(media_provider_pids)
+    for pid in $current_pids; do
+      case " $previous_pids " in
+        *" $pid "*) ;;
+        *) return 0 ;;
+      esac
+    done
+    if [ "$i" -eq 0 ] || [ $((i % 10)) -eq 0 ]; then
+      wake_media_provider
+    fi
+    usleep "$delay_us" 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+write_media_provider_hot_reload_request() {
+  provider_pid="$1"
+  request_id="$(date +%s%N 2>/dev/null || true)-$$"
+  [ -n "$request_id" ] || request_id="$(cat /proc/uptime 2>/dev/null | tr -d ' .')-$$"
+  temp_file="${HOT_RELOAD_REQUEST_FILE}.tmp.$$"
+  printf 'request=%s provider_pid=%s\n' "$request_id" "$provider_pid" > "$temp_file" || return 1
+  chmod 644 "$temp_file" 2>/dev/null || true
+  mv -f "$temp_file" "$HOT_RELOAD_REQUEST_FILE" || return 1
+  printf '%s\n' "$request_id"
+}
+
+signal_media_provider_hot_reload() {
+  provider_pid="$1"
+  kill -USR2 "$provider_pid" 2>/dev/null
+}
+
+hot_reload_completed_count() {
+  grep -F "media provider hot reload completed request=$1 " "$RUNNING_LOG_FILE" 2>/dev/null \
+    | awk -v pid="pid=$2" '$NF == pid { n++ } END { print n+0 }'
+}
+
+running_app_remount_completed_count() {
+  request_id="$1"
+  grep -F "running app remount completed request=$request_id " "$RUNNING_LOG_FILE" 2>/dev/null | wc -l
+}
+
+wait_for_media_provider_hot_reload() {
+  request_id="$1"
+  provider_pid="$2"
+  before_count="$3"
+  attempts="${4:-100}"
+  delay_us="${5:-100000}"
+  boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    ack=$(cat "$HOT_RELOAD_ACK_FILE" 2>/dev/null || true)
+    if [ -n "$boot_id" ] && [ "$ack" = "stage=hot_reload_ok request=$request_id pid=$provider_pid boot_id=$boot_id" ]; then
+      return 0
+    fi
+    current_count=$(hot_reload_completed_count "$request_id" "$provider_pid")
+    if [ "$current_count" -gt "$before_count" ] 2>/dev/null; then
+      return 0
+    fi
+    usleep "$delay_us" 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+request_running_app_remount() {
+  required="${1:-1}"
+  if ! is_daemon_alive; then
+    log_ctl "running app remount skipped: daemon not running"
+    remount_fail_reason daemon-not-running
+    [ "$required" = "1" ] && return 1
+    return 0
+  fi
+  request_id="$(date +%s%N 2>/dev/null || true)-$$"
+  [ -n "$request_id" ] || request_id="$(cat /proc/uptime 2>/dev/null | tr -d ' .')-$$"
+  before_count=$(running_app_remount_completed_count "$request_id")
+  daemon_bin="$MODDIR/bin/srx_daemon"
+  if [ ! -x "$daemon_bin" ] || ! "$daemon_bin" control "reconcile-running:$request_id" >/dev/null 2>&1; then
+    log_ctl "running app remount request failed"
+    remount_fail_reason daemon-control-failed
+    return 1
+  fi
+  attempts=100
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    current_count=$(running_app_remount_completed_count "$request_id")
+    if [ "$current_count" -gt "$before_count" ] 2>/dev/null; then
+      log_ctl "running app remount completed request=$request_id"
+      printf 'running app remount completed request=%s\n' "$request_id"
+      return 0
+    fi
+    usleep 100000 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
+  log_ctl "running app remount timed out request=$request_id"
+  remount_fail_reason remount-timeout
+  return 1
+}
+
+media_provider_hook_ready() {
+  pid="$1"
+  boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  process_start_ticks=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+  [ -n "$pid" ] && [ -n "$boot_id" ] && [ -n "$process_start_ticks" ] || return 1
+  install_state=$(cat "$LOGS_DIR/.media_hook_install_state.$pid" 2>/dev/null || cat "$LOGS_DIR/.media_hook_install_state" 2>/dev/null)
+  printf '%s\n' "$install_state" | grep -Fq "stage=init_ok pid=$pid boot_id=$boot_id start_ticks=$process_start_ticks "
+}
+
+wait_for_media_provider_hook_ready() {
+  attempts="${1:-100}"
+  delay_us="${2:-100000}"
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    for pid in $(media_provider_pids); do
+      if media_provider_hook_ready "$pid"; then
+        return 0
+      fi
+    done
+    if [ "$i" -eq 0 ] || [ $((i % 10)) -eq 0 ]; then
+      wake_media_provider
+    fi
+    usleep "$delay_us" 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+restart_media_provider() {
+  require_running_remount="${1:-0}"
+  previous_pids=$(media_provider_pids)
+  # 应用进程和 MediaProvider 均保持运行，只在 Provider 进程内刷新运行时状态。
+  provider_pid=""
+  for pid in $previous_pids; do
+    provider_pid="$pid"
+    break
+  done
+  if [ -z "$provider_pid" ]; then
+    log_ctl "media provider hot reload skipped: provider not running"
+    remount_fail_reason provider-not-running
+    return 1
+  fi
+  request_id=$(write_media_provider_hot_reload_request "$provider_pid") || {
+    log_ctl "media provider hot reload request write failed"
+    remount_fail_reason hot-reload-request-failed
+    return 1
+  }
+  before_count=$(hot_reload_completed_count "$request_id" "$provider_pid")
+  if ! signal_media_provider_hot_reload "$provider_pid"; then
+    log_ctl "media provider hot reload signal failed pid=$provider_pid"
+    remount_fail_reason hot-reload-signal-failed
+    return 1
+  fi
+  if wait_for_media_provider_hot_reload "$request_id" "$provider_pid" "$before_count" 100 100000; then
+    log_ctl "media provider hot reload ready pid=$provider_pid"
+    ready=0
+  else
+    log_ctl "media provider hot reload timed out pid=$provider_pid"
+    remount_fail_reason hot-reload-timeout
+    ready=1
+  fi
+  if [ "$ready" -eq 0 ]; then
+    if ! request_running_app_remount "$require_running_remount"; then
+      ready=1
+    fi
+  fi
+  start_collectors_if_needed
+  return "$ready"
+}
+
+is_process_alive() {
+  pid="$1"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+is_pid_file_alive() {
+  pid_file="$1"
+  [ -f "$pid_file" ] || return 1
+  pid=$(cat "$pid_file" 2>/dev/null)
+  is_process_alive "$pid"
+}
+
+is_verbose_logging_enabled() {
+  [ -f "$CONFIG_DIR/global.json" ] || return 1
+  grep -Eq '"verbose_logging_enabled"[[:space:]]*:[[:space:]]*true' "$CONFIG_DIR/global.json" 2>/dev/null
+}
+
+is_runtime_disabled() {
+  [ -f "$RUNTIME_DISABLE_FILE" ] || [ -f "$MODDIR/disable" ]
+}
+
+is_managed_temp_path() {
+  [ "$1" != "/data/local/tmp/srx_" ] || return 1
+  case "$1" in
+    /data/local/tmp/srx_*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *..*) return 1 ;;
+  esac
+  return 0
+}
+
+build_diagnostic_archive() {
+  stage="$1"
+  archive="$2"
+  progress="$3"
+  is_managed_temp_path "$stage" || return 64
+  is_managed_temp_path "$archive" || return 64
+  [ -z "$progress" ] || is_managed_temp_path "$progress" || return 64
+
+  script="$MODDIR/service.d/diagnostic_archive.sh"
+  [ -r "$script" ] || return 127
+  if [ -n "$progress" ]; then
+    /system/bin/sh "$script" "$stage" "$archive" "$progress"
+  else
+    /system/bin/sh "$script" "$stage" "$archive"
+  fi
+}
+
+clear_monitor_log() {
+  mkdir -p "$LOGS_DIR"
+  daemon_bin="$MODDIR/bin/srx_daemon"
+  request_id="$(cat /proc/uptime 2>/dev/null | tr -d ' .')-$$"
+  if [ -x "$daemon_bin" ]; then
+    rm -f "$MONITOR_CLEAR_ACK_FILE" "$MONITOR_CLEAR_ACK_FILE.tmp"
+    if "$daemon_bin" control "clear-monitor:$request_id"; then
+      i=0
+      while [ "$i" -lt 40 ]; do
+        if [ -f "$MONITOR_CLEAR_ACK_FILE" ] &&
+          [ "$(cat "$MONITOR_CLEAR_ACK_FILE" 2>/dev/null)" = "$request_id" ]; then
+          rm -f "$MONITOR_CLEAR_ACK_FILE" "$MONITOR_CLEAR_ACK_FILE.tmp"
+          return 0
+        fi
+        usleep 50000 2>/dev/null || sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+    # 兼容尚未支持清理确认令牌的旧 daemon；新版本优先走上面的握手。
+    if "$daemon_bin" control clear-monitor; then
+      usleep 100000 2>/dev/null || sleep 0.1
+      return 0
+    fi
+  fi
+  base="$LOGS_DIR/file_monitor.log"
+  for f in "$base".*; do
+    suffix="${f##*.}"
+    case "$suffix" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    rm -f "$f"
+  done
+  : > "$LOGS_DIR/file_monitor.log"
+  chmod 666 "$LOGS_DIR/file_monitor.log" 2>/dev/null
+}
+
+reset_runtime_stats() {
+  stats_dir="/data/adb/storage.redirect.x"
+  mkdir -p "$stats_dir"
+  daemon_bin="$MODDIR/bin/srx_daemon"
+  ack_file="$stats_dir/.stats.reset.ok"
+  rm -f "$ack_file"
+  if [ -x "$daemon_bin" ] && "$daemon_bin" control reset-stats; then
+    i=0
+    while [ "$i" -lt 20 ]; do
+      if [ -f "$ack_file" ]; then
+        rm -f "$ack_file"
+        return 0
+      fi
+      usleep 50000 2>/dev/null || sleep 0.05
+      i=$((i + 1))
+    done
+    return 1
+  fi
+  is_daemon_alive && return 1
+  printf 'schema=2\nruntime_activations=0\n' > "$stats_dir/.stats.tmp" || return 1
+  chmod 600 "$stats_dir/.stats.tmp" 2>/dev/null
+  mv -f "$stats_dir/.stats.tmp" "$stats_dir/stats"
+}
+
+is_daemon_alive() {
+  is_pid_file_alive "$DAEMON_PID_FILE" || pidof srx_daemon >/dev/null 2>&1
+}
+
+# 共享宿主会话状态指示：校验快照 boot_id 与宿主进程身份（pid + start_ticks）。
+# 不探测宿主挂载点可达性——宿主 FUSE 挂载位于 daemon 命名空间，其它命名空间不可见；
+# endpoint 失效的假活宿主由 daemon 侧 reconcile 自愈，这里只做概览展示级别的判活。
+host_status() {
+  snapshot="$MODDIR/tmp/fuse_host.snapshot"
+  boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  if [ -r "$snapshot" ] && [ -n "$boot_id" ]; then
+    snap_boot_id=$(sed -n 's/^boot_id=//p' "$snapshot")
+    pid=$(sed -n 's/^pid=//p' "$snapshot")
+    start_ticks=$(sed -n 's/^start_ticks=//p' "$snapshot")
+    policies=$(sed -n 's/^policies=//p' "$snapshot")
+    proc_ticks=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)
+    if [ -n "$proc_ticks" ] && [ "$proc_ticks" != "$start_ticks" ]; then
+      : # pid 复用或宿主换代，判定不活跃
+    elif [ -z "$proc_ticks" ]; then
+      # awk 不可用时退化为仅 kill -0 判活，避免误报。
+      is_process_alive "$pid" && proc_ticks="$start_ticks"
+    fi
+    if [ "$snap_boot_id" = "$boot_id" ] &&
+      [ -n "$pid" ] &&
+      [ -n "$start_ticks" ] &&
+      [ "$proc_ticks" = "$start_ticks" ]; then
+      policy_count=0
+      if [ -n "$policies" ]; then
+        without_commas=${policies//,/}
+        policy_count=$(( ${#policies} - ${#without_commas} + 1 ))
+      fi
+      echo "active pid=$pid policies=$policy_count"
+      return 0
+    fi
+  fi
+  echo inactive
+}
+
+start_collectors_if_needed() {
+  if is_runtime_disabled; then
+    stop_pid_file "$LOGS_DIR/.monitor_collector.pid"
+    return 0
+  fi
+
+  stop_pid_file "$LOGS_DIR/.monitor_collector.pid"
+
+  if is_pid_file_alive "$LOGS_DIR/.config_event_collector.pid" \
+    && is_pid_file_alive "$LOGS_DIR/.package_event_collector.pid"; then
+    # verbose 开启时只校验常驻的 debug 采集器。
+    #
+    # media_state / app_status 快照是**一次性后台任务**（跑完即退），把它们当成
+    # 「必须在位」会让每次配置保存都判成「采集器缺失」，进而重启整个 service.sh
+    # ——白白中断采集几秒，还会短暂出现两套事件循环。`.running_collector.pid` 与
+    # `.app_status_collector.pid` 由同一个 `start_debug_logcat_collector` 写入、
+    # 指向同一进程，查一个就够。
+    if is_daemon_alive \
+      && { ! is_verbose_logging_enabled \
+      || is_pid_file_alive "$LOGS_DIR/.running_collector.pid"; }; then
+      return 0
+    fi
+  fi
+
+  if [ -r "$MODDIR/service.sh" ]; then
+    sh "$MODDIR/service.sh" >/dev/null 2>&1 &
+    log_ctl "service collectors restart requested"
+  fi
+}
+
+stop_runtime() {
+  mkdir -p "$LOGS_DIR" "$CONFIG_DIR" "$APPS_DIR"
+  touch "$RUNTIME_DISABLE_FILE"
+  # 与 KernelSU/Magisk 共用模块停用标记，避免管理器列表与运行时状态分叉。
+  touch "$MODDIR/disable"
+  chmod 644 "$RUNTIME_DISABLE_FILE" 2>/dev/null
+  printf '{"runtime_disabled":true}\n' > "$CONFIG_DIR/runtime_state.json"
+  chmod 644 "$CONFIG_DIR/runtime_state.json" 2>/dev/null
+
+  stop_pid_file "$DAEMON_PID_FILE"
+  # daemon 已停止或完成自身退出清理后，再处理崩溃遗留的状态文件，避免并发改动同一 namespace。
+  if [ -x "$MODDIR/bin/srx_daemon" ]; then
+    run_bounded 15 "$MODDIR/bin/srx_daemon" cleanup-mounts
+  fi
+  stop_collectors
+
+  restart_media_provider
+  log_ctl "runtime stopped"
+}
+
+start_runtime() {
+  rm -f "$RUNTIME_DISABLE_FILE"
+  rm -f "$MODDIR/disable"
+  mkdir -p "$LOGS_DIR" "$CONFIG_DIR" "$APPS_DIR"
+  printf '{"runtime_disabled":false}\n' > "$CONFIG_DIR/runtime_state.json"
+  chmod 644 "$CONFIG_DIR/runtime_state.json" 2>/dev/null
+  if [ -r "$MODDIR/service.sh" ]; then
+    sh "$MODDIR/service.sh" >/dev/null 2>&1 &
+  fi
+  restart_media_provider
+  log_ctl "runtime started"
+}
+
+status_runtime() {
+  if [ -d "$PENDING_MODULE_DIR" ]; then
+    echo reboot_required
+  elif [ -f "$RUNTIME_DISABLE_FILE" ]; then
+    echo disabled
+  elif [ -f "$MODDIR/disable" ]; then
+    echo disabled
+  else
+    boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    boot_ok=$(cat "$BOOT_OK_FILE" 2>/dev/null)
+    boot_module_version=$(cat "$BOOT_MODULE_VERSION_FILE" 2>/dev/null)
+    module_version=$(sed -n 's/^versionCode=//p; s/^version=//p' "$MODDIR/module.prop" 2>/dev/null | tr '\n' ' ')
+    if [ -n "$module_version" ] && [ "$boot_module_version" != "$module_version" ]; then
+      echo reboot_required
+    elif [ -n "$boot_id" ] && { [ "$boot_ok" = "$boot_id" ] || [ -f "$LOGS_DIR/boot_${boot_id}.marker" ]; }; then
+      echo enabled
+    else
+      echo reboot_required
+    fi
+  fi
+}
+
+run_doctor() {
+  daemon_bin="$MODDIR/bin/srx_daemon"
+  if [ ! -x "$daemon_bin" ]; then
+    echo "找不到 srx_daemon：$daemon_bin" >&2
+    return 127
+  fi
+  "$daemon_bin" doctor
+}
+
+case "$1" in
+  stop) stop_runtime ;;
+  start) start_runtime ;;
+  restart) stop_runtime; start_runtime ;;
+  remount-running|restart-media|media-restart|hot-reload-media) restart_media_provider 1 ;;
+  ensure-collectors) start_collectors_if_needed ;;
+  clear-monitor) clear_monitor_log ;;
+  reset-stats) reset_runtime_stats ;;
+  doctor) run_doctor ;;
+  diagnostic-archive) build_diagnostic_archive "$2" "$3" "$4" ;;
+  host-status) host_status ;;
+  status|"") status_runtime ;;
+  *) echo "用法：srxctl {start|stop|restart|remount-running|ensure-collectors|clear-monitor|reset-stats|doctor|diagnostic-archive|host-status|status}" >&2; exit 2 ;;
+esac
