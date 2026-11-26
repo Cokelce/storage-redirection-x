@@ -29,6 +29,7 @@
 !/android/app/src/**/
 !/android/app/src/main/**/*.kt
 !/android/app/src/debug/**/*.kt
+!/android/app/src/test/**/*.kt
 !/android/app/src/main/**/*.xml
 !/android/app/src/debug/**/*.xml
 !/android/app/src/main/res/**/*.png
