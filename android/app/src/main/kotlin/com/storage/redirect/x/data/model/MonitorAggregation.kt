@@ -1,64 +1,38 @@
 package com.storage.redirect.x.data.model
 
-// 只合并显示，数据库保留每一条原始记录。
+// 只聚合显示用的连续重复访问，不合并创建、结果不同或身份不明的事件。
 object MonitorAggregation {
     private const val WINDOW_MS = 3000L
-    private val GROUPABLE = setOf("READ", "WRITE", "OPEN", "CREATE", "UPDATE")
-
-    private data class Key(
-        val process: String,
-        val pid: Int,
-        val uid: Int,
-        val caller: String,
-        val path: String,
-        val op: String,
-        val error: Int?,
-        val isSuccess: Boolean,
-        val extra: String?,
-    )
+    private val repeatable = setOf("READ", "WRITE", "OPEN", "UPDATE")
 
     fun group(entries: List<FileMonitorEntry>): List<FileMonitorEntry> {
         val result = ArrayList<FileMonitorEntry>(entries.size)
-        val indexByKey = HashMap<Key, Int>()
         for (entry in entries) {
-            val canGroup = entry.timeMillis > 0 && entry.opType in GROUPABLE
-            if (!canGroup) {
+            val previous = result.lastOrNull()
+            if (previous == null || !canMerge(previous, entry)) {
                 result.add(entry)
                 continue
             }
-            // 偏移量不影响重复操作合并；错误、调用方与进程必须保持独立。
-            val key =
-                Key(
-                    entry.packageName,
-                    entry.processId,
-                    entry.uid,
-                    entry.caller,
-                    entry.path,
-                    entry.opType,
-                    entry.errorNo,
-                    entry.isSuccess,
-                    entry.extra?.substringBefore("|offset="),
-                )
-            val index = indexByKey[key]
-            val previous = index?.let(result::get)
-            val first = minOf(previous?.timeMillis ?: entry.timeMillis, entry.timeMillis)
-            val last = maxOf(previous?.lastTimeMillis ?: entry.lastTimeMillis, entry.lastTimeMillis)
-            if (previous != null && last - first <= WINDOW_MS) {
-                val latest = if (entry.lastTimeMillis > previous.lastTimeMillis) entry else previous
-                result[index] =
-                    latest.copy(
-                        sequence = maxOf(previous.sequence, entry.sequence),
-                        timeMillis = first,
-                        lastTimeMillis = last,
-                        count = previous.count + entry.count,
-                        bytes = previous.bytes + entry.bytes,
-                        lostRecords = previous.lostRecords + entry.lostRecords,
-                    )
-            } else {
-                indexByKey[key] = result.size
-                result.add(entry)
-            }
+            result[result.lastIndex] = previous.copy(
+                timeMillis = minOf(previous.timeMillis, entry.timeMillis),
+                lastTimeMillis = maxOf(previous.lastTimeMillis, entry.lastTimeMillis),
+                count = previous.count + entry.count,
+                bytes = previous.bytes + entry.bytes,
+                lostRecords = previous.lostRecords + entry.lostRecords,
+            )
         }
         return result
+    }
+
+    private fun canMerge(a: FileMonitorEntry, b: FileMonitorEntry): Boolean {
+        // SRX-R 可能同时记录请求和独立观察；在没有严格配对证据时保留原样。
+        if (a.isBranchRecord || b.isBranchRecord || a.hasCreateIntent || b.hasCreateIntent ||
+            a.opType !in repeatable || a.opType != b.opType || a.timeMillis <= 0 || b.timeMillis <= 0 ||
+            a.resultState != MonitorResultState.SUCCESS || b.resultState != MonitorResultState.SUCCESS ||
+            a.uid <= 0 || a.processId <= 0 || a.caller.isBlank() || a.caller == "-") return false
+        if (maxOf(a.lastTimeMillis, b.lastTimeMillis) - minOf(a.timeMillis, b.timeMillis) > WINDOW_MS) return false
+        return a.packageName == b.packageName && a.processId == b.processId && a.uid == b.uid &&
+            a.caller == b.caller && a.path == b.path && a.errorNo == b.errorNo &&
+            a.identifyMethod == b.identifyMethod && a.extra == b.extra && a.nativeResult == b.nativeResult
     }
 }
