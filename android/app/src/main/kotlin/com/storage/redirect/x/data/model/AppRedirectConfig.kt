@@ -34,11 +34,7 @@ data class AppRedirectConfig(
         )) {
             if (paths.isNotEmpty()) obj.add(key, JsonArray().apply { paths.forEach { add(it) } })
         }
-        if (pathMappings.isNotEmpty()) {
-            val map = JsonObject()
-            pathMappings.forEach { map.addProperty(it.requestPath, it.finalPath) }
-            obj.add("path_mappings", map)
-        }
+        encodeMappings(pathMappings)?.let { obj.add("path_mappings", it) }
         return obj
     }
 
@@ -49,28 +45,69 @@ data class AppRedirectConfig(
 
             val allowedRealPaths = readPaths(json.get("allowed_real_paths")?.takeIf { it.isJsonArray })
 
-            val mappings = mutableListOf<StoragePathMapping>()
-            val mappingsObj = json.get("path_mappings")
-            if (mappingsObj != null && mappingsObj.isJsonObject) {
-                mappingsObj.asJsonObject.entrySet().forEach { (key, value) ->
-                    val requestPath = key.trim()
-                    val finalPath = stringValue(value)?.trim() ?: return@forEach
-                    if (requestPath.isNotEmpty() && finalPath.isNotEmpty()) {
-                        mappings.add(StoragePathMapping(requestPath, finalPath))
-                    }
-                }
-            }
-
             return AppRedirectConfig(
                 packageName = packageName,
                 isEnabled = isEnabled,
                 allowedRealPaths = allowedRealPaths,
-                pathMappings = mappings.sortedBy { it.requestPath },
+                pathMappings = readMappings(json.get("path_mappings")),
                 isMappingModeOnly = booleanValue(json.get(DirectoryPolicyField.Mode.jsonKey)) ?: false,
                 sandboxedPaths = readPaths(json.get(DirectoryPolicyField.Sandbox.jsonKey)),
                 readOnlyPaths = readPaths(json.get(DirectoryPolicyField.ReadOnly.jsonKey)),
             )
         }
+
+        internal fun readMappings(value: JsonElement?): List<StoragePathMapping> = when {
+            value == null -> emptyList()
+            value.isJsonObject -> value.asJsonObject.entrySet().mapNotNull { (request, target) ->
+                stringValue(target)?.let { StoragePathMapping(request, it) }
+            }
+            value.isJsonArray -> value.asJsonArray.mapNotNull(::readMappingRow)
+            else -> emptyList()
+        }
+
+        private fun readMappingRow(value: JsonElement): StoragePathMapping? {
+            if (!value.isJsonObject) return null
+            val row = value.asJsonObject
+            val request = row.get("request_path")?.let(::stringValue) ?: return null
+            val target = row.get("final_path")?.let(::stringValue) ?: return null
+            return StoragePathMapping(request, target)
+        }
+
+        private fun encodeMappings(mappings: List<StoragePathMapping>, original: JsonElement? = null): JsonElement? {
+            if (mappings.isEmpty()) return null
+            if (original?.isJsonArray != true && mappings.distinctBy { it.requestPath }.size == mappings.size) {
+                return JsonObject().apply { mappings.forEach { addProperty(it.requestPath, it.finalPath) } }
+            }
+            val originalRows = original?.takeIf { it.isJsonArray }?.asJsonArray.orEmptyRows()
+                .groupBy(::readMappingRow).mapValues { (_, rows) -> ArrayDeque(rows) }
+            return JsonArray().apply {
+                mappings.forEach { mapping ->
+                    add(originalRows[mapping]?.removeFirstOrNull() ?: JsonObject().apply {
+                        addProperty("request_path", mapping.requestPath)
+                        addProperty("final_path", mapping.finalPath)
+                    })
+                }
+            }
+        }
+
+        // 无法识别的字段值不能用部分解析的列表覆盖。
+        internal fun writeMappings(user: JsonObject, mappings: List<StoragePathMapping>): Boolean {
+            val original = user.get("path_mappings")
+            val previous = readMappings(original)
+            if (mappings == previous) return true
+            val originalCount = when {
+                original == null -> 0
+                original.isJsonArray -> original.asJsonArray.size()
+                original.isJsonObject -> original.asJsonObject.size()
+                else -> return false
+            }
+            if (originalCount != previous.size) return false
+            val updated = encodeMappings(mappings, original)
+            if (updated == null) user.remove("path_mappings") else user.add("path_mappings", updated)
+            return true
+        }
+
+        private fun JsonArray?.orEmptyRows(): Iterable<JsonElement> = this ?: emptyList()
 
         private fun readPaths(value: JsonElement?): List<String> = when {
             value == null -> emptyList()

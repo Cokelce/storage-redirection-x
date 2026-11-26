@@ -69,7 +69,9 @@ class TemplateRepository {
                 TemplateApplyMode.Merge -> current.copy(
                     isEnabled = true,
                     allowedRealPaths = current.allowedRealPaths + template.allowedRealPaths,
-                    pathMappings = current.pathMappings + template.pathMappings,
+                    pathMappings = current.pathMappings.filterNot { existing ->
+                        template.pathMappings.any { it.requestPath == existing.requestPath }
+                    } + template.pathMappings,
                 )
                 TemplateApplyMode.Replace -> current.copy(
                     isEnabled = true,

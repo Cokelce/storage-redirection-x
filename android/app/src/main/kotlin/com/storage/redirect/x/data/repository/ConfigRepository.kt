@@ -415,10 +415,11 @@ class ConfigRepository {
             val userValue = users.get(key)
             if (userValue != null && !userValue.isJsonObject) return false
             val user = userValue?.asJsonObject ?: JsonObject()
+            if (policyField == null && !AppRedirectConfig.writeMappings(user, config.pathMappings)) return false
             val previous = userValue?.let { AppRedirectConfig.fromUserJson(config.packageName, user).toUserJson() }
             val updated = config.toUserJson()
             // 旧编辑器不拥有独立策略字段，切换单个策略也不重写其它规则。
-            val fields = if (policyField == null) listOf("enabled", "allowed_real_paths", "path_mappings")
+            val fields = if (policyField == null) listOf("enabled", "allowed_real_paths")
             else if (userValue == null) listOf("enabled", policyField.jsonKey)
             else listOf(policyField.jsonKey)
             fields.forEach { field ->

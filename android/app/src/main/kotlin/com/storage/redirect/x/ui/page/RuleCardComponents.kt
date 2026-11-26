@@ -90,8 +90,9 @@ internal fun PathMappingRow(
     finalPath: String,
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
+    onEdit: (() -> Unit)? = null,
 ) {
-    RuleRow(onDelete = onDelete, modifier = modifier) {
+    RuleRow(onDelete = onDelete, modifier = modifier, onEdit = onEdit) {
         Text(
             text = requestPath,
             fontFamily = FontFamily.Monospace,
@@ -116,6 +117,7 @@ internal fun PathMappingRow(
 private fun RuleRow(
     onDelete: () -> Unit,
     modifier: Modifier,
+    onEdit: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     Row(
@@ -126,7 +128,12 @@ private fun RuleRow(
             .padding(start = RULE_CARD_CONTENT_PADDING, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f).padding(vertical = 8.dp)) {
+        val editLabel = stringResource(R.string.common_edit)
+        val bodyModifier = if (onEdit == null) Modifier else Modifier.clickable(
+            onClickLabel = editLabel,
+            onClick = onEdit,
+        )
+        Column(modifier = Modifier.weight(1f).then(bodyModifier).padding(vertical = 8.dp)) {
             content()
         }
         IconButton(onClick = onDelete) {

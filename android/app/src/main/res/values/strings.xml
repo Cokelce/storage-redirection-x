@@ -169,6 +169,17 @@
     <string name="rule_config_mapping_request_path">Request Path</string>
     <string name="rule_config_mapping_final_path">Final Path</string>
     <string name="rule_config_mapping_hint">When the app accesses the request path, it actually reads and writes the final path.</string>
+    <string name="rule_config_mapping_branch_hint">Use storage-relative paths. * and ? can match a public request under a named folder; matches go to one fixed target, with no captures or suffix. Nested requests use the more specific rule.</string>
+    <string name="rule_config_mapping_unsafe">Path contains a protected component, placeholder, or unsupported syntax.</string>
+    <string name="rule_config_mapping_private">Only literal subfolders under this app’s own Android/data folder are supported. App roots, the sdcard sandbox, and shared-UID private mappings are not allowed.</string>
+    <string name="rule_config_mapping_pattern">Wildcards are only allowed in a public request under a named folder and must map to a fixed public target.</string>
+    <string name="rule_config_mapping_duplicate">Another mapping already uses an equivalent request path. Edit that rule instead.</string>
+    <string name="rule_config_mapping_cycle">Mapping paths can overlap in a cycle. Choose a different target.</string>
+    <string name="rule_config_mapping_depth">A mapping chain cannot exceed 10 rules.</string>
+    <string name="rule_config_mapping_legacy_conflict">This mapping would link to an existing rule outside the supported path boundaries.</string>
+    <string name="rule_config_mapping_backend">This mapping requires the SRX-R backend.</string>
+    <string name="rule_config_mapping_shared_conflict">These mappings cannot be synchronized without replacing or copying a shared-UID package’s rules.</string>
+    <string name="rule_config_mapping_template_unsupported">These mappings cannot be exported to a reusable template without losing rules.</string>
     <string name="rule_config_no_paths">No allowed paths configured</string>
     <string name="rule_config_no_mappings">No mappings configured</string>
     <string name="rule_config_restart_hint">Changes will automatically stop the target app to take effect</string>

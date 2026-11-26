@@ -168,6 +168,17 @@
     <string name="rule_config_mapping_request_path">请求路径</string>
     <string name="rule_config_mapping_final_path">最终路径</string>
     <string name="rule_config_mapping_hint">应用访问请求路径时，实际读写的是最终路径。</string>
+    <string name="rule_config_mapping_branch_hint">使用共享存储相对路径。可在有明确名称的公共目录下用 * 和 ? 匹配请求；所有匹配均指向同一个固定目标，不保留捕获内容或后缀。嵌套请求优先使用更具体的映射。</string>
+    <string name="rule_config_mapping_unsafe">路径包含受保护的目录、占位符或不支持的语法。</string>
+    <string name="rule_config_mapping_private">只支持此应用自身 Android/data 下的非通配子目录；不允许应用根目录、sdcard 沙盒或共享 UID 的私有映射。</string>
+    <string name="rule_config_mapping_pattern">只允许在有明确名称的公共目录下匹配请求，且必须映射到固定的公共目标。</string>
+    <string name="rule_config_mapping_duplicate">已有规则使用等价的请求路径，请编辑原规则。</string>
+    <string name="rule_config_mapping_cycle">映射路径重叠，可能形成循环。请选择其他目标。</string>
+    <string name="rule_config_mapping_depth">映射链最多可以包含 10 条规则。</string>
+    <string name="rule_config_mapping_legacy_conflict">当前映射会间接连接到超出支持范围的已有规则，未保存。</string>
+    <string name="rule_config_mapping_backend">当前映射需要 SRX-R 后端支持。</string>
+    <string name="rule_config_mapping_shared_conflict">同步这些映射会覆盖或复制共享 UID 应用的规则，未保存。</string>
+    <string name="rule_config_mapping_template_unsupported">这些映射无法无损保存为通用模板。</string>
     <string name="rule_config_no_paths">未配置允许路径</string>
     <string name="rule_config_no_mappings">未配置映射</string>
     <string name="rule_config_restart_hint">修改后将自动停止目标应用以使配置生效</string>

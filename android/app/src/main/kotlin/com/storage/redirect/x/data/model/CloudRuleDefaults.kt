@@ -7,7 +7,9 @@ object CloudRuleDefaults {
         return config.updateAppConfig(current.copy(
             isEnabled = true,
             allowedRealPaths = rule?.allowedRealPaths.orEmpty() + current.allowedRealPaths,
-            pathMappings = rule?.pathMappings.orEmpty() + current.pathMappings,
+            pathMappings = rule?.pathMappings.orEmpty().filterNot { incoming ->
+                current.pathMappings.any { it.requestPath.trim().equals(incoming.requestPath, ignoreCase = true) }
+            } + current.pathMappings,
         ))
     }
 }

@@ -46,7 +46,10 @@ import com.storage.redirect.x.data.model.DirectoryPolicyField
 import com.storage.redirect.x.data.model.PathValidationResult
 import com.storage.redirect.x.data.model.RedirectConfig
 import com.storage.redirect.x.data.model.RedirectTemplate
-import com.storage.redirect.x.data.model.StoragePathMapping
+import com.storage.redirect.x.data.model.MappingEdit
+import com.storage.redirect.x.data.model.MappingProblem
+import com.storage.redirect.x.data.model.editMapping
+import com.storage.redirect.x.data.model.isPortableMapping
 import com.storage.redirect.x.data.repository.ConfigRepository
 import com.storage.redirect.x.data.repository.PathBrowserRepository
 import com.storage.redirect.x.data.repository.SharedUidRepository
@@ -141,6 +144,7 @@ private fun RuleConfigContent(
     val showMappingDialog = remember { mutableStateOf(false) }
     var dialogMappingRequestPathInput by remember { mutableStateOf("") }
     var dialogMappingFinalPathInput by remember { mutableStateOf("") }
+    var editingMappingIndex by remember { mutableStateOf<Int?>(null) }
     var mappingDialogErrorResId by remember { mutableStateOf<Int?>(null) }
 
     // 删除确认弹窗
@@ -174,6 +178,7 @@ private fun RuleConfigContent(
         newConfig: RedirectConfig,
         policyField: DirectoryPolicyField? = null,
         updatePolicy: ((AppRedirectConfig) -> AppRedirectConfig)? = null,
+        shouldSyncMappings: Boolean = false,
     ) {
         var finalConfig = newConfig
         val affectedPackages = linkedSetOf(packageName)
@@ -200,6 +205,7 @@ private fun RuleConfigContent(
                 if (currentAppConfig != null) {
                     val peer = finalConfig.getAppConfig(sharedPkg)
                     finalConfig = finalConfig.setAppConfig(sharedPkg, currentAppConfig.copy(
+                        pathMappings = if (shouldSyncMappings) currentAppConfig.pathMappings else peer?.pathMappings.orEmpty(),
                         isMappingModeOnly = peer?.isMappingModeOnly ?: false,
                         sandboxedPaths = peer?.sandboxedPaths.orEmpty(),
                         readOnlyPaths = peer?.readOnlyPaths.orEmpty(),
@@ -208,6 +214,8 @@ private fun RuleConfigContent(
             }
         }
 
+        val previousConfig = config
+        val wasModified = hasModified
         config = finalConfig
         hasModified = true
 
@@ -217,9 +225,22 @@ private fun RuleConfigContent(
                 saveMutex.withLock { configRepo.saveAppConfigs(finalConfig, affectedPackages, policyField) }
             }
             if (!isSaved) {
+                if (config === finalConfig) {
+                    config = previousConfig
+                    hasModified = wasModified
+                }
                 Toast.makeText(context, R.string.rule_config_save_failed, Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    fun canSyncMappings(next: RedirectConfig): Boolean {
+        val current = config.getAppConfig(packageName)?.pathMappings.orEmpty()
+        val edited = next.getAppConfig(packageName)?.pathMappings.orEmpty()
+        return sharedPackages.isEmpty() || (edited.all(::isPortableMapping) && sharedPackages.all { peer ->
+            val existing = config.getAppConfig(peer)?.pathMappings.orEmpty()
+            existing.isEmpty() || (current.all(::isPortableMapping) && existing == current)
+        })
     }
 
     fun editPolicy(field: DirectoryPolicyField, update: (AppRedirectConfig) -> AppRedirectConfig) {
@@ -248,6 +269,11 @@ private fun RuleConfigContent(
     }
 
     fun applyTemplateToCurrent(template: RedirectTemplate, mode: TemplateApplyMode) {
+        if (template.pathMappings.any { !isPortableMapping(it) }) {
+            clearTemplateSelection()
+            Toast.makeText(context, R.string.rule_config_mapping_template_unsupported, Toast.LENGTH_SHORT).show()
+            return
+        }
         val result = templateRepo.applyTemplate(config, packageName, sharedPackages, template, mode)
         clearTemplateSelection()
         val previousConfig = config
@@ -570,6 +596,13 @@ private fun RuleConfigContent(
                                 PathMappingRow(
                                     requestPath = mapping.requestPath,
                                     finalPath = mapping.finalPath,
+                                    onEdit = {
+                                        editingMappingIndex = index
+                                        dialogMappingRequestPathInput = mapping.requestPath
+                                        dialogMappingFinalPathInput = mapping.finalPath
+                                        mappingDialogErrorResId = null
+                                        showMappingDialog.value = true
+                                    },
                                     onDelete = {
                                         deleteTarget = DeleteTarget.Mapping(index)
                                         showDeleteDialog.value = true
@@ -581,6 +614,7 @@ private fun RuleConfigContent(
                                     icon = AppIcons.Add,
                                     text = stringResource(R.string.rule_config_add_mapping),
                                     onClick = {
+                                        editingMappingIndex = null
                                         dialogMappingRequestPathInput = ""
                                         dialogMappingFinalPathInput = ""
                                         mappingDialogErrorResId = null
@@ -611,11 +645,13 @@ private fun RuleConfigContent(
         }
     }
 
-    // 映射添加弹窗
+    // 映射添加／编辑弹窗
     WindowDialog(
         show = showMappingDialog.value && !isBrowsing,
-        title = stringResource(R.string.rule_config_add_mapping),
-        summary = stringResource(R.string.rule_config_mapping_hint),
+        title = stringResource(if (editingMappingIndex == null) R.string.rule_config_add_mapping else R.string.common_edit),
+        summary = stringResource(
+            if (supportsDirectoryPolicies) R.string.rule_config_mapping_branch_hint else R.string.rule_config_mapping_hint
+        ),
         onDismissRequest = {
             mappingDialogErrorResId = null
             showMappingDialog.value = false
@@ -652,32 +688,27 @@ private fun RuleConfigContent(
         DialogButtonRow(
             show = showMappingDialog,
             onConfirm = {
-                val mappingRequestPathValidation =
-                    RedirectConfig.validateMappingPath(dialogMappingRequestPathInput, packageName)
-                if (mappingRequestPathValidation !is PathValidationResult.Valid) {
-                    mappingDialogErrorResId = resolvePathValidationErrorResId(mappingRequestPathValidation)
+                val result = editMapping(
+                    mappings = config.getAppConfig(packageName)?.pathMappings.orEmpty(),
+                    index = editingMappingIndex,
+                    request = dialogMappingRequestPathInput,
+                    target = dialogMappingFinalPathInput,
+                    packageName = packageName,
+                    userId = userId,
+                    supportsBranchMappings = supportsDirectoryPolicies,
+                    isSharedUid = sharedPackages.isNotEmpty(),
+                )
+                if (result is MappingEdit.Rejected) {
+                    mappingDialogErrorResId = result.problem.messageId()
                     return@DialogButtonRow false
                 }
-
-                val mappingFinalPathValidation = RedirectConfig.validateMappingPath(dialogMappingFinalPathInput)
-                if (mappingFinalPathValidation !is PathValidationResult.Valid) {
-                    mappingDialogErrorResId = resolvePathValidationErrorResId(mappingFinalPathValidation)
+                val next = config.withPathMappings(packageName, (result as MappingEdit.Accepted).mappings)
+                if (!canSyncMappings(next)) {
+                    mappingDialogErrorResId = R.string.rule_config_mapping_shared_conflict
                     return@DialogButtonRow false
                 }
-
-                if (mappingRequestPathValidation.normalized == mappingFinalPathValidation.normalized) {
-                    mappingDialogErrorResId = R.string.rule_config_error_same_paths
-                    return@DialogButtonRow false
-                }
-
                 mappingDialogErrorResId = null
-                scope.launch {
-                    val mapping = StoragePathMapping(
-                        mappingRequestPathValidation.normalized,
-                        mappingFinalPathValidation.normalized
-                    )
-                    saveConfig(config.addPathMapping(packageName, mapping))
-                }
+                saveConfig(next, shouldSyncMappings = true)
                 true
             }
         )
@@ -716,7 +747,14 @@ private fun RuleConfigContent(
                     return@DialogButtonRow false
                 }
                 val currentConfig = config.getAppConfig(packageName) ?: return@DialogButtonRow false
-                templateRepo.saveTemplate(templateRepo.createTemplateFromApp(templateName, currentConfig))
+                val template = templateRepo.createTemplateFromApp(templateName, currentConfig)
+                if (currentConfig.pathMappings.any { !isPortableMapping(it) } ||
+                    template.pathMappings.size != currentConfig.pathMappings.size
+                ) {
+                    Toast.makeText(context, R.string.rule_config_mapping_template_unsupported, Toast.LENGTH_SHORT).show()
+                    return@DialogButtonRow false
+                }
+                templateRepo.saveTemplate(template)
                 Toast.makeText(context, R.string.templates_saved, Toast.LENGTH_SHORT).show()
                 true
             },
@@ -849,14 +887,17 @@ private fun RuleConfigContent(
             show = showDeleteDialog,
             confirmText = stringResource(R.string.common_delete),
             onConfirm = {
-                scope.launch {
-                    val target = deleteTarget ?: return@launch
-                    val newConfig = when (target) {
-                        is DeleteTarget.Path -> config.removeAllowedRealPath(packageName, target.index)
-                        is DeleteTarget.Mapping -> config.removePathMapping(packageName, target.index)
-                    }
-                    saveConfig(newConfig)
+                val target = deleteTarget ?: return@DialogButtonRow false
+                val next = when (target) {
+                    is DeleteTarget.Path -> config.removeAllowedRealPath(packageName, target.index)
+                    is DeleteTarget.Mapping -> config.removePathMapping(packageName, target.index)
                 }
+                val isMapping = target is DeleteTarget.Mapping
+                if (isMapping && !canSyncMappings(next)) {
+                    Toast.makeText(context, R.string.rule_config_mapping_shared_conflict, Toast.LENGTH_SHORT).show()
+                    return@DialogButtonRow false
+                }
+                saveConfig(next, shouldSyncMappings = isMapping)
                 true
             }
         )
@@ -932,4 +973,18 @@ internal fun DialogButtonRow(
             modifier = Modifier.weight(1f)
         )
     }
+}
+
+private fun MappingProblem.messageId(): Int = when (this) {
+    MappingProblem.Empty -> R.string.rule_config_error_empty
+    MappingProblem.Absolute -> R.string.rule_config_error_absolute
+    MappingProblem.Unsafe -> R.string.rule_config_mapping_unsafe
+    MappingProblem.PrivatePath -> R.string.rule_config_mapping_private
+    MappingProblem.Pattern -> R.string.rule_config_mapping_pattern
+    MappingProblem.Duplicate -> R.string.rule_config_mapping_duplicate
+    MappingProblem.SamePath -> R.string.rule_config_error_same_paths
+    MappingProblem.Cycle -> R.string.rule_config_mapping_cycle
+    MappingProblem.TooDeep -> R.string.rule_config_mapping_depth
+    MappingProblem.LegacyConflict -> R.string.rule_config_mapping_legacy_conflict
+    MappingProblem.Backend -> R.string.rule_config_mapping_backend
 }

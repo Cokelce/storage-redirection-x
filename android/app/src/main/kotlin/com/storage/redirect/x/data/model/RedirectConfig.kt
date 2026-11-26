@@ -50,24 +50,7 @@ data class RedirectConfig(
 
     // 更新应用配置
     fun updateAppConfig(config: AppRedirectConfig): RedirectConfig {
-        // 标准化路径
-        val cleanedPaths = normalizeAllowedPaths(config.allowedRealPaths)
-
-        val mappingByRequest = linkedMapOf<String, StoragePathMapping>()
-        for (mapping in config.pathMappings) {
-            val requestPath = normalizeMappingPath(mapping.requestPath, config.packageName) ?: continue
-            val finalPath = normalizeMappingPath(mapping.finalPath) ?: continue
-            if (requestPath == finalPath) continue
-            mappingByRequest[requestPath] = StoragePathMapping(requestPath, finalPath)
-        }
-        val cleanedMappings = mappingByRequest.values.sortedBy { it.requestPath }
-
-        val cleanedConfig = config.copy(
-            allowedRealPaths = cleanedPaths,
-            pathMappings = cleanedMappings,
-        )
-
-        return replaceAppConfig(cleanedConfig)
+        return replaceAppConfig(config.copy(allowedRealPaths = normalizeAllowedPaths(config.allowedRealPaths)))
     }
 
     // 仅修改独立策略字段时，不重新标准化已有白名单或映射。
@@ -105,23 +88,17 @@ data class RedirectConfig(
         return updateAppConfig(existing.copy(allowedRealPaths = newPaths))
     }
 
-    // 添加路径映射
-    fun addPathMapping(packageName: String, mapping: StoragePathMapping): RedirectConfig {
-        val existing = getAppConfig(packageName)
-        val newConfig = existing?.copy(
-            pathMappings = existing.pathMappings + mapping
-        ) ?: AppRedirectConfig(
-            packageName = packageName, isEnabled = true, pathMappings = listOf(mapping)
-        )
-        return updateAppConfig(newConfig)
+    internal fun withPathMappings(packageName: String, mappings: List<StoragePathMapping>): RedirectConfig {
+        val existing = getAppConfig(packageName) ?: AppRedirectConfig(packageName)
+        return replaceAppConfig(existing.copy(pathMappings = mappings))
     }
 
     // 移除路径映射
     fun removePathMapping(packageName: String, index: Int): RedirectConfig {
         val existing = getAppConfig(packageName) ?: return this
-        if (index >= existing.pathMappings.size) return this
+        if (index !in existing.pathMappings.indices) return this
         val newMappings = existing.pathMappings.toMutableList().apply { removeAt(index) }
-        return updateAppConfig(existing.copy(pathMappings = newMappings))
+        return withPathMappings(packageName, newMappings)
     }
 
     // 设置应用配置（用于同步共享 UID 配置）
