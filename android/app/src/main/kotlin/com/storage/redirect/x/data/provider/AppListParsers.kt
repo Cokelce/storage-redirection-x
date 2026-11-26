@@ -4,7 +4,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 private val packageNamePattern = Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*")
-private val userPattern = Regex("^\\s*UserInfo\\{(\\d+):(.*):[0-9A-Fa-f]+}.*$")
+private val userPattern = Regex("^\\s*UserInfo\\{(\\d+):(.*):[0-9A-Fa-f]+\\}.*$")
 private val packageHeader = Regex("  Package \\[([^]]+)] .*:")
 private val userHeader = Regex("    User (\\d+):(?: (.*))?")
 private val installedFlag = Regex("(?:^|\\s)installed=true(?:\\s|$)")
