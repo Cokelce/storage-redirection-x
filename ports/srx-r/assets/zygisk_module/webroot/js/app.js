@@ -4614,43 +4614,6 @@
     );
   }
 
-  function cloneForBackupDigest(value, options) {
-    const copy = JSON.parse(JSON.stringify(value || {}));
-    if (options?.includeAutoEnableNewApps === false && copy.global) {
-      delete copy.global.auto_enable_redirect_for_new_apps;
-      delete copy.global.auto_enable_new_apps_template_id;
-    }
-    if (options?.includeAutoEnableNewAppsTemplateId === false && copy.global) {
-      delete copy.global.auto_enable_new_apps_template_id;
-    }
-    if (options?.includeVerboseLogging === false && copy.global) {
-      delete copy.global.verbose_logging_enabled;
-    }
-    if (options?.includeUiPreferences === false) {
-      delete copy.ui;
-    }
-    if (options?.includeTemplates === false) {
-      delete copy.templates;
-    }
-    if (options?.includeMonitorFilters === false) {
-      delete copy.monitor_filters;
-    }
-    if (options?.legacyDefaultMonitorOperations === true && copy.monitor_filters) {
-      const ops = copy.monitor_filters.excluded_operations;
-      const isCurrentDefault = isSameStringSet(ops, DEFAULT_MONITOR_FILTER_OPERATIONS);
-      if (isCurrentDefault)
-        copy.monitor_filters.excluded_operations = LEGACY_DEFAULT_MONITOR_FILTER_OPERATIONS.slice();
-    }
-    if (options?.legacyFullDefaultMonitorOperations === true && copy.monitor_filters) {
-      const ops = copy.monitor_filters.excluded_operations;
-      const isCurrentDefault = isSameStringSet(ops, DEFAULT_MONITOR_FILTER_OPERATIONS);
-      if (isCurrentDefault)
-        copy.monitor_filters.excluded_operations =
-          LEGACY_FULL_DEFAULT_MONITOR_FILTER_OPERATIONS.slice();
-    }
-    return copy;
-  }
-
   function utf8Bytes(value) {
     if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(String(value));
     const encoded = unescape(encodeURIComponent(String(value)));
@@ -4757,21 +4720,6 @@
     if (algorithm === "SHA-256") return await sha256Hex(canonical);
     if (algorithm === "FNV-1A-32") return fnv32Hex(canonical);
     throw new Error("备份校验算法不支持");
-  }
-
-  function normalizeBackupGlobalConfig(raw) {
-    const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-    return {
-      file_monitor_enabled: source.file_monitor_enabled === true,
-      fuse_fix_enabled: source.fuse_fix_enabled !== false,
-      storage_backend_mode: "auto",
-      verbose_logging_enabled: source.verbose_logging_enabled === true,
-      auto_enable_redirect_for_new_apps: source.auto_enable_redirect_for_new_apps === true,
-      auto_enable_new_apps_template_id: isSafeTemplateId(source.auto_enable_new_apps_template_id)
-        ? String(source.auto_enable_new_apps_template_id)
-        : "",
-      app_config_auto_save: source.app_config_auto_save === true,
-    };
   }
 
   function normalizeBackupUiPreferences(raw) {
@@ -5206,25 +5154,6 @@
     return { config: { users }, warnings };
   }
 
-  function normalizeBackupApps(rawApps) {
-    const apps = {};
-    const warnings = [];
-    const source = rawApps && typeof rawApps === "object" && !Array.isArray(rawApps) ? rawApps : {};
-    Object.keys(source)
-      .sort((a, b) => a.localeCompare(b))
-      .slice(0, BACKUP_MAX_APPS + 1)
-      .forEach((packageName) => {
-        if (Object.keys(apps).length >= BACKUP_MAX_APPS) {
-          warnings.push("应用配置超过 " + BACKUP_MAX_APPS + " 个，已截断");
-          return;
-        }
-        const normalized = normalizeBackupAppConfig(packageName, source[packageName]);
-        if (normalized.config) apps[packageName] = normalized.config;
-        normalized.warnings.forEach((item) => warnings.push(packageName + "：" + item));
-      });
-    return { apps, warnings };
-  }
-
   function createTemplateId() {
     const random = Math.random().toString(36).slice(2, 10);
     return "tpl-" + Date.now().toString(36) + "-" + random;
@@ -5413,28 +5342,13 @@
   }
 
   async function buildBackupPayload() {
-    const [globalConfig, configuredConfigs, templatesRaw, monitorFilters, version] =
-      await Promise.all([
-        Api.readGlobalConfig(),
-        Api.readConfiguredAppConfigs({ force: true }),
-        Api.readTemplates(),
-        Api.readMonitorFilters({ force: true }),
-        Api.getModuleVersion(),
-      ]);
-    const apps = {};
-    (configuredConfigs || []).forEach((item) => {
-      const packageName = item?.packageName || "";
-      if (!isBackupPackageName(packageName) || !item?.config) return;
-      const normalized = normalizeBackupAppConfig(packageName, item.config);
-      if (normalized.config) apps[packageName] = normalized.config;
-    });
-    const data = {
-      global: normalizeBackupGlobalConfig(globalConfig),
-      apps,
-      templates: normalizeTemplates(templatesRaw),
-      monitor_filters: normalizeBackupMonitorFilters(monitorFilters),
-      ui: buildBackupUiPreferences(),
-    };
+    const [data, version] = await Promise.all([
+      Api.readBackupSnapshot(parseBackupJson, BACKUP_MAX_BYTES),
+      Api.getModuleVersion(),
+    ]);
+    data.ui = { ...data.ui, ...buildBackupUiPreferences() };
+    validateBackupSnapshot(data);
+    const apps = data.apps;
     const canonical = stableJson(data);
     const integrity = await createBackupIntegrity(canonical);
     return {
@@ -5451,7 +5365,7 @@
           (sum, cfg) => sum + Object.keys(cfg.users || {}).length,
           0,
         ),
-        templateCount: data.templates.length,
+        templateCount: data.templates?.length || 0,
       },
       integrity,
       data,
@@ -5952,99 +5866,197 @@
     });
   }
 
-  async function parseBackupText(text) {
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new Error("备份文件不是有效 JSON");
+  function parseBackupJson(text) {
+    // JSON.parse 对重复键采用后值覆盖，备份必须拒绝这种跨端歧义。
+    const token = /[\x20\t\r\n]*("(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}\[\],:])/y;
+    let offset = 0;
+    let remaining = 250000;
+    function next() {
+      token.lastIndex = offset;
+      const match = token.exec(text);
+      if (!match) throw new Error("备份文件不是有效 JSON");
+      offset = token.lastIndex;
+      return match[1];
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-      throw new Error("备份格式错误");
-    if (parsed.magic !== BACKUP_MAGIC) throw new Error("不是 Storage Redirect X 备份");
-    if (
-      !Number.isInteger(parsed.schema) ||
-      parsed.schema < 1 ||
-      parsed.schema > BACKUP_SCHEMA_VERSION
-    )
-      throw new Error("备份格式版本不支持");
-    if (!parsed.module || parsed.module.id !== BACKUP_MODULE_ID)
-      throw new Error("备份属于其它模块");
-    if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data))
-      throw new Error("备份缺少数据区");
-    const normalized = normalizeBackupApps(parsed.data.apps);
-    const ui = normalizeBackupUiPreferences(parsed.data.ui);
-    const data = {
-      global: normalizeBackupGlobalConfig(parsed.data.global),
-      apps: normalized.apps,
-      templates: normalizeTemplates(parsed.data.templates),
-      monitor_filters: normalizeBackupMonitorFilters(parsed.data.monitor_filters),
-    };
-    if (ui) data.ui = ui;
-    if (!parsed.integrity?.value) throw new Error("备份缺少校验信息");
-    const expected = String(parsed.integrity.value);
-    const buildDigestCandidates = async (source) => {
-      const optionSets = [];
-      const autoOptions = [
-        {},
-        { includeAutoEnableNewAppsTemplateId: false },
-        { includeAutoEnableNewApps: false },
-      ];
-      const verboseOptions = [{}, { includeVerboseLogging: false }];
-      const uiOptions = ui ? [{}, { includeUiPreferences: false }] : [{}];
-      const templateOptions = [{}, { includeTemplates: false }];
-      autoOptions.forEach((autoOption) => {
-        verboseOptions.forEach((verboseOption) => {
-          uiOptions.forEach((uiOption) => {
-            templateOptions.forEach((templateOption) => {
-              optionSets.push({
-                ...autoOption,
-                ...verboseOption,
-                ...uiOption,
-                ...templateOption,
-              });
-            });
-          });
-        });
+    function read(value, depth) {
+      if (depth > 64 || --remaining < 0) throw new Error("备份 JSON 过于复杂");
+      if (value === "{") {
+        const out = Object.create(null);
+        let key = next();
+        if (key === "}") return out;
+        while (true) {
+          if (key[0] !== '"' || next() !== ":") throw new Error("备份对象格式错误");
+          const name = JSON.parse(key);
+          if (Object.hasOwn(out, name)) throw new Error("备份包含重复 JSON 键");
+          out[name] = read(next(), depth + 1);
+          const delimiter = next();
+          if (delimiter === "}") return out;
+          if (delimiter !== ",") throw new Error("备份对象格式错误");
+          key = next();
+        }
+      }
+      if (value === "[") {
+        const out = [];
+        let item = next();
+        if (item === "]") return out;
+        while (true) {
+          out.push(read(item, depth + 1));
+          const delimiter = next();
+          if (delimiter === "]") return out;
+          if (delimiter !== ",") throw new Error("备份数组格式错误");
+          item = next();
+        }
+      }
+      const scalar = JSON.parse(value);
+      if (typeof scalar === "number" && (value.length > 128 || !Number.isFinite(scalar)))
+        throw new Error("备份数字格式错误");
+      return scalar;
+    }
+    const result = read(next(), 0);
+    if (/[^\x20\t\r\n]/.test(text.slice(offset))) throw new Error("备份 JSON 有多余内容");
+    return result;
+  }
+
+  function isBackupObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  const BACKUP_STORAGE_ALIAS = /^\/(?:sdcard|storage\/self\/primary|storage\/emulated\/([0-9]+)|data\/media\/([0-9]+)|mnt\/user\/([0-9]+)\/primary|mnt\/runtime\/(?:default|read|write|full)\/emulated\/([0-9]+)|mnt\/(?:user|installer|androidwritable|pass_through)\/[0-9]+\/emulated\/([0-9]+))\//;
+  const BACKUP_PATTERN = /[?*]/;
+
+  function backupPathText(raw, mapping) {
+    if (typeof raw !== "string" || raw.length > 512 || /[<>:"|\x00-\x1f\x7f-\x9f]/.test(raw))
+      throw new Error("备份规则路径非法");
+    let path = raw.trim();
+    if (!mapping) path = path.replace(/^!?\^?/, "").trimStart();
+    if (mapping && (path.includes("\\") || /^[!^]/.test(path) ||
+      /\$(?:\{)?(?:APP_DATA_DIR|REDIRECT_TARGET)|\{(?:app_data_dir|redirect_target)\}/.test(path)))
+      throw new Error("备份映射路径非法");
+    path = path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+    if (!path || path.split("/").some((part) => part === "." || part === ".."))
+      throw new Error("备份规则路径非法");
+    return path;
+  }
+
+  function backupMappingPath(raw, pkg, user, source) {
+    let path = backupPathText(raw, true);
+    const absolute = path.startsWith("/");
+    if (absolute) {
+      const alias = path.match(BACKUP_STORAGE_ALIAS);
+      const owner = alias?.slice(1).find(Boolean);
+      if (!alias || (owner && owner !== "0" && owner !== user)) throw new Error("备份映射绝对路径非法");
+      path = path.slice(alias[0].length);
+    }
+    const parts = path.split("/");
+    const pattern = BACKUP_PATTERN.test(path);
+    const isPrivate = /^android$/i.test(parts[0]);
+    if (parts.some((part) => /^\.(?:transforms|picker_transcoded)$/i.test(part)) ||
+      (pattern && (!source || BACKUP_PATTERN.test(parts[0]))) ||
+      (isPrivate && (absolute || pattern || !pkg || parts[0] !== "Android" || parts[1] !== "data" ||
+        parts[2] !== pkg || parts.length < 4 || /^sdcard$/i.test(parts[3]))))
+      throw new Error("备份映射不符合高级路径规则");
+    return { key: path.replace(/[A-Z]/g, (c) => c.toLowerCase()), pattern, isPrivate };
+  }
+
+  function validateBackupMappings(value, pkg, user) {
+    if (!Array.isArray(value) && !isBackupObject(value)) throw new Error("备份映射格式错误");
+    const rows = Array.isArray(value) ? value : Object.entries(value).map(([request_path, final_path]) => ({ request_path, final_path }));
+    if (rows.length > 1024) throw new Error("备份映射数量过多");
+    const keys = new Set();
+    const sources = [];
+    const targets = [];
+    for (const row of rows) {
+      if (!isBackupObject(row)) throw new Error("备份映射格式错误");
+      const from = backupMappingPath(row.request_path, pkg, user, true);
+      const to = backupMappingPath(row.final_path, pkg, user, false);
+      if (keys.has(from.key) || from.key === to.key || (from.pattern && to.isPrivate))
+        throw new Error("备份映射存在重复或不安全路径");
+      keys.add(from.key);
+      const parts = from.key.split("/");
+      const firstPattern = parts.findIndex((part) => BACKUP_PATTERN.test(part));
+      sources.push(firstPattern < 0 ? from.key : parts.slice(0, firstPattern).join("/"));
+      targets.push(to.key);
+    }
+    const heights = [];
+    function visit(index, depth) {
+      if (depth >= MAX_PATH_MAPPING_DEPTH || heights[index] === -1) throw new Error("备份映射循环或链过深");
+      if (heights[index]) {
+        if (depth + heights[index] > MAX_PATH_MAPPING_DEPTH) throw new Error("备份映射链过深");
+        return heights[index];
+      }
+      heights[index] = -1;
+      const target = targets[index];
+      let height = 1;
+      sources.forEach((source, child) => {
+        if (target === source || target.startsWith(source + "/") || source.startsWith(target + "/"))
+          height = Math.max(height, visit(child, depth + 1) + 1);
       });
-      return Promise.all(
-        optionSets.map((options) => {
-          const cloned = Object.keys(options).length
-            ? cloneForBackupDigest(source, options)
-            : source;
-          return verifyBackupDigest(stableJson(cloned), parsed.integrity);
-        }),
-      );
-    };
-    const baseDigests = await buildDigestCandidates(data);
-    const legacyMonitorData = cloneForBackupDigest(data, {
-      legacyDefaultMonitorOperations: true,
-    });
-    const legacyMonitorDigests =
-      stableJson(legacyMonitorData) === stableJson(data)
-        ? []
-        : await buildDigestCandidates(legacyMonitorData);
-    const legacyFullMonitorData = cloneForBackupDigest(data, {
-      legacyFullDefaultMonitorOperations: true,
-    });
-    const legacyFullMonitorDigests =
-      stableJson(legacyFullMonitorData) === stableJson(data)
-        ? []
-        : await buildDigestCandidates(legacyFullMonitorData);
-    const noMonitorData = cloneForBackupDigest(data, {
-      includeMonitorFilters: false,
-    });
-    const monitorCompatDigests = await buildDigestCandidates(noMonitorData);
-    if (
-      ![
-        ...baseDigests,
-        ...legacyMonitorDigests,
-        ...legacyFullMonitorDigests,
-        ...monitorCompatDigests,
-      ].includes(expected)
-    )
+      return (heights[index] = height);
+    }
+    sources.forEach((_, index) => visit(index, 0));
+  }
+
+  function validateBackupApp(config, pkg) {
+    if (!isBackupObject(config) || !isBackupObject(config.users) || !Object.keys(config.users).length)
+      throw new Error("备份缺少用户配置");
+    for (const [user, profile] of Object.entries(config.users)) {
+      if (!/^(?:0|[1-9][0-9]{0,9})$/.test(user) || Number(user) > 2147483647 || !isBackupObject(profile))
+        throw new Error("备份用户配置非法");
+      for (const key of ["enabled", "mapping_mode_only"]) {
+        if (Object.hasOwn(profile, key) && typeof profile[key] !== "boolean") throw new Error("备份规则开关非法");
+      }
+      for (const key of ["allowed_real_paths", "excluded_real_paths", "sandboxed_paths", "read_only_paths"]) {
+        if (!Object.hasOwn(profile, key)) continue;
+        const paths = profile[key];
+        for (const raw of Array.isArray(paths) ? paths : [paths]) {
+          const path = backupPathText(raw, false);
+          if (path.startsWith("/") && !BACKUP_STORAGE_ALIAS.test(path)) throw new Error("备份规则绝对路径非法");
+        }
+      }
+      if (Object.hasOwn(profile, "path_mappings")) validateBackupMappings(profile.path_mappings, pkg, user);
+    }
+  }
+
+  function validateBackupSnapshot(data) {
+    if (!isBackupObject(data) || !isBackupObject(data.apps) || Object.keys(data.apps).length > BACKUP_MAX_APPS)
+      throw new Error("备份应用区段非法");
+    for (const [name, app] of Object.entries(data.apps)) {
+      if (!/^[A-Za-z0-9_.-]{1,240}$/.test(name) || [".", "..", "__proto__"].includes(name))
+        throw new Error("备份包名非法");
+      validateBackupApp(app, name);
+    }
+    for (const key of ["global", "monitor_filters", "ui"]) {
+      if (Object.hasOwn(data, key) && !isBackupObject(data[key])) throw new Error("备份区段非法：" + key);
+    }
+    if (data.global && Object.hasOwn(data.global, "auto_enable_new_apps_template_id")) {
+      const id = data.global.auto_enable_new_apps_template_id;
+      if (typeof id !== "string" || (id !== "" && !isSafeTemplateId(id))) throw new Error("备份全局模板 ID 非法");
+    }
+    if (!Object.hasOwn(data, "templates")) return;
+    if (!Array.isArray(data.templates) || data.templates.length > BACKUP_MAX_APPS) throw new Error("备份模板区段非法");
+    const ids = new Set();
+    for (const template of data.templates) {
+      if (!isBackupObject(template) || typeof template.id !== "string" || !isSafeTemplateId(template.id) || ids.has(template.id) ||
+        typeof template.name !== "string" || !template.name.trim()) throw new Error("备份模板非法或重复");
+      ids.add(template.id);
+      validateBackupApp(template.config, "");
+    }
+  }
+
+  async function parseBackupText(text) {
+    if (utf8Bytes(text).length > BACKUP_MAX_BYTES) throw new Error("备份文件过大");
+    const parsed = parseBackupJson(text);
+    if (!isBackupObject(parsed) || parsed.magic !== BACKUP_MAGIC) throw new Error("不是 Storage Redirect X 备份");
+    if (parsed.schema !== 1 && parsed.schema !== BACKUP_SCHEMA_VERSION) throw new Error("备份格式版本不支持");
+    if (!isBackupObject(parsed.module) || parsed.module.id !== BACKUP_MODULE_ID) throw new Error("备份属于其它模块");
+    if (!isBackupObject(parsed.data)) throw new Error("备份缺少数据区");
+    if (!isBackupObject(parsed.integrity) || typeof parsed.integrity.value !== "string" ||
+      typeof parsed.integrity.algorithm !== "string") throw new Error("备份缺少校验信息");
+    // 旧版本缺省字段不补齐；所有实际携带的字段都必须参与同一次校验。
+    if (parsed.integrity.value !== await verifyBackupDigest(stableJson(parsed.data), parsed.integrity))
       throw new Error("备份校验失败，文件可能被改动");
-    return { data, warnings: normalized.warnings, meta: parsed };
+    validateBackupSnapshot(parsed.data);
+    return { data: parsed.data, meta: parsed };
   }
 
   async function handleBackupFileSelected(event) {
@@ -6058,14 +6070,10 @@
       const parsed = await parseBackupText(text);
       loading.close();
       const appCount = Object.keys(parsed.data.apps || {}).length;
-      const warningHint = parsed.warnings.length
-        ? "有 " + parsed.warnings.length + " 条不兼容字段会被忽略。"
-        : "";
       const confirmed = await confirmAction(
         "将用备份覆盖当前全局设置、全部应用配置、外观偏好和检查更新设置，共 " +
           appCount +
           " 个应用。" +
-          warningHint +
           "还原后建议重启已配置应用或相关媒体进程。是否继续？",
       );
       if (!confirmed) return;
@@ -6081,10 +6089,10 @@
     try {
       const ok = await Api.restoreConfigSnapshot(data);
       if (!ok) throw new Error("写入配置失败");
-      State.globalConfig = data.global;
-      State.templates = data.templates || [];
-      State.monitorFilters = normalizeBackupMonitorFilters(data.monitor_filters);
-      restoreBackupUiPreferences(data.ui);
+      if (data.global) State.globalConfig = await Api.readGlobalConfig();
+      if (data.templates) State.templates = normalizeTemplates(data.templates);
+      if (data.monitor_filters) State.monitorFilters = normalizeBackupMonitorFilters(data.monitor_filters);
+      restoreBackupUiPreferences(normalizeBackupUiPreferences(data.ui));
       State.appsLoaded = false;
       State.configuredApps = Object.keys(data.apps || {});
       appListCache = { user: [], system: [] };
@@ -7799,6 +7807,10 @@
 
   if (window.__SRX_ENABLE_TEST_EXPORTS__) {
     window.__SRX_WEBUI_TEST__ = {
+      parseBackupText,
+      buildBackupPayload,
+      buildBackupZipBytes,
+      decodeBackupFileBytes,
       normalizeBackupAppConfig,
       normalizeBackupMonitorFilters,
       normalizeBackupUiPreferences,

@@ -8,6 +8,7 @@ import com.storage.redirect.x.BuildConfig
 import com.storage.redirect.x.data.model.AppRedirectConfig
 import com.storage.redirect.x.data.model.DirectoryPolicyField
 import com.storage.redirect.x.data.model.RedirectConfig
+import com.storage.redirect.x.data.model.RedirectTemplate
 import com.storage.redirect.x.data.service.BranchDaemon
 import com.storage.redirect.x.data.service.MonitorService
 import com.storage.redirect.x.data.service.RootService
@@ -22,10 +23,14 @@ import kotlinx.coroutines.withContext
 
 private const val FILE_DUMP_MARKER = "@@SRX@@"
 
+data class AutoRedirectSettings(val isEnabled: Boolean = false, val templateId: String = "")
+
 // 配置仓库：读取/写入全局配置和应用配置
 class ConfigRepository {
 
     private val gson = GsonBuilder().setPrettyPrinting().create()
+    private val globalGson = GsonBuilder().serializeNulls().setPrettyPrinting().create()
+    private val templatePackagePattern = Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)*")
 
     // 加载完整配置
     suspend fun load(userId: Int): RedirectConfig {
@@ -116,18 +121,73 @@ class ConfigRepository {
                 }
             }
             Logger.debug("Partial app configs saved")
-            // 不用默认用户范围，避免停止其他 Android 用户的同名应用。
-            val restartPackages = targetPackages.filter {
-                it != BuildConfig.APPLICATION_ID &&
-                    it.all { c -> c.isLetterOrDigit() || c == '.' || c == '_' }
-            }
-            if (restartPackages.isNotEmpty()) {
-                RootService.runCommand(restartPackages.joinToString("; ") {
-                    "am force-stop --user ${config.userId} '$it'"
-                })
-            }
+            restartConfiguredPackages(targetPackages, config.userId)
             true
         }
+
+    internal suspend fun readTemplateProfile(packageName: String, userId: Int): JsonObject? =
+        withContext(Dispatchers.IO) {
+            appConfigWriteMutex.withLock {
+                readRuleForTemplate(packageName)?.get("users")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get(userId.toString())?.takeIf { it.isJsonObject }?.asJsonObject
+            }
+        }
+
+    internal suspend fun applyTemplate(
+        userId: Int,
+        targets: Map<String, Boolean>,
+        template: RedirectTemplate,
+        mode: TemplateApplyMode,
+    ): TemplateApplyStatus = withContext(Dispatchers.IO) {
+        if (userId < 0 || targets.isEmpty() || targets.keys.any { !templatePackagePattern.matches(it) }) {
+            return@withContext TemplateApplyStatus.WriteFailed
+        }
+        val source = template.profileFor(userId) ?: return@withContext TemplateApplyStatus.MissingUser
+        val supportsBranch = BranchDaemon.isAvailable()
+        val written = mutableListOf<String>()
+        val status = appConfigWriteMutex.withLock {
+            val updates = linkedMapOf<String, JsonObject>()
+            // 先验证整个批次；规则不兼容时不写入任何应用。
+            for ((packageName, isSharedUid) in targets) {
+                val json = readRuleForTemplate(packageName) ?: return@withLock TemplateApplyStatus.WriteFailed
+                val prepared = TemplateRepository.mergeUserProfile(
+                    json, source, packageName, userId, mode, supportsBranch, isSharedUid, template.legacyPathsOnly,
+                )
+                if (prepared != TemplateApplyStatus.Saved) return@withLock prepared
+                updates[packageName] = json
+            }
+            if (!ensureAppsConfigDir()) return@withLock TemplateApplyStatus.WriteFailed
+            for ((packageName, json) in updates) {
+                if (!writeAppConfigJson(packageName, json, preserveNulls = true)) {
+                    return@withLock TemplateApplyStatus.WriteFailed
+                }
+                written.add(packageName)
+            }
+            TemplateApplyStatus.Saved
+        }
+        restartConfiguredPackages(written, userId)
+        status
+    }
+
+    private suspend fun readRuleForTemplate(packageName: String): JsonObject? {
+        if (!templatePackagePattern.matches(packageName)) return null
+        val path = Paths.appConfigFile(packageName)
+        val result = RootService.runCommand("if [ -e '$path' ]; then cat '$path'; else exit 44; fi")
+        return when (result.exitCode) {
+            0 -> parseRuleFile(result.stdout)
+            44 -> JsonObject()
+            else -> null
+        }
+    }
+
+    private suspend fun restartConfiguredPackages(packageNames: Collection<String>, userId: Int) {
+        val restartPackages = packageNames.filter {
+            it != BuildConfig.APPLICATION_ID && it.all { c -> c.isLetterOrDigit() || c == '.' || c == '_' }
+        }
+        if (restartPackages.isNotEmpty()) {
+            RootService.runCommand(restartPackages.joinToString("; ") { "am force-stop --user $userId '$it'" })
+        }
+    }
 
     suspend fun setFuseFixerEnabled(isEnabled: Boolean): Boolean =
         withContext(Dispatchers.IO) {
@@ -186,11 +246,15 @@ class ConfigRepository {
             writeGlobalConfig(retentionSeconds = seconds)
         }
 
-    suspend fun readAutoRedirectNewApps(): Boolean = readGlobalConfig().isAutoRedirectNewAppsEnabled
+    suspend fun readAutoRedirectSettings(): AutoRedirectSettings = readGlobalConfig().autoRedirectSettings
 
     suspend fun setAutoRedirectNewApps(isEnabled: Boolean): Boolean = withContext(Dispatchers.IO) {
-        if (!BranchDaemon.isAvailable()) return@withContext false
         writeGlobalConfig(isAutoRedirectNewAppsEnabled = isEnabled)
+    }
+
+    suspend fun setAutoRedirectTemplate(templateId: String): Boolean = withContext(Dispatchers.IO) {
+        if (templateId.isNotEmpty() && !isSafeAutoRedirectTemplateId(templateId)) return@withContext false
+        writeGlobalConfig(autoRedirectTemplateId = templateId)
     }
 
     // 读取全局配置，字段缺失时走保守默认
@@ -205,9 +269,15 @@ class ConfigRepository {
                 isFileMonitorEnabled = readBoolean(json, "file_monitor_enabled") ?: defaults.isFileMonitorEnabled,
                 isFuseFixerEnabled = readBoolean(json, if (branch) "fuse_fix_enabled" else "fuse_fixer_enabled")
                     ?: defaults.isFuseFixerEnabled,
-                isAutoRedirectNewAppsEnabled = readBoolean(json, AUTO_REDIRECT_NEW_APPS_KEY) ?: false,
+                autoRedirectSettings = AutoRedirectSettings(
+                    isEnabled = readBoolean(json, AUTO_REDIRECT_NEW_APPS_KEY) ?: false,
+                    templateId = json.get(AUTO_REDIRECT_TEMPLATE_ID_KEY)
+                        ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
+                        ?.asString?.takeIf(::isSafeAutoRedirectTemplateId).orEmpty(),
+                ),
                 fileMonitorRetentionSeconds =
-                    json.get("file_monitor_retention_seconds")?.asLong?.takeIf { it >= 0 }
+                    json.get("file_monitor_retention_seconds")?.takeIf { it.isJsonPrimitive }
+                        ?.asString?.toLongOrNull()?.takeIf { it >= 0 }
                         ?: 604800L,
             )
         } catch (_: Exception) {
@@ -274,13 +344,25 @@ class ConfigRepository {
         isFuseFixerEnabled: Boolean? = null,
         retentionSeconds: Long? = null,
         isAutoRedirectNewAppsEnabled: Boolean? = null,
+        autoRedirectTemplateId: String? = null,
     ): Boolean {
         return globalWriteMutex.withLock {
             if (!ensureConfigDir()) {
                 return@withLock false
             }
             val branch = BranchDaemon.isAvailable()
-            val existing = RootService.readFile(Paths.GLOBAL_CONFIG_FILE)
+            val existing = if (isAutoRedirectNewAppsEnabled != null || autoRedirectTemplateId != null) {
+                if (!branch) return@withLock false
+                // 文件不可读时不把它当作空配置覆盖。
+                val path = Paths.GLOBAL_CONFIG_FILE
+                val result = RootService.runCommand(
+                    "if [ -e '$path' ] || [ -L '$path' ]; then cat '$path'; else printf '{}'; fi"
+                )
+                if (!result.isSuccess || result.stdout.isBlank()) return@withLock false
+                result.stdout
+            } else {
+                RootService.readFile(Paths.GLOBAL_CONFIG_FILE)
+            }
             val globalJson = try {
                 updateGlobalConfig(
                     existing,
@@ -289,12 +371,13 @@ class ConfigRepository {
                     retentionSeconds,
                     branch,
                     isAutoRedirectNewAppsEnabled,
+                    autoRedirectTemplateId,
                 )
             } catch (error: RuntimeException) {
                 Logger.error("Parse global config failed", error)
                 return@withLock false
             }
-            val content = gson.toJson(globalJson) + "\n"
+            val content = globalGson.toJson(globalJson) + "\n"
             val temporary = "${Paths.GLOBAL_CONFIG_FILE}.tmp"
             val isSaved =
                 RootService.writeFile(temporary, content) &&
@@ -344,9 +427,10 @@ class ConfigRepository {
             writeAppConfigJson(config.packageName, mergedJson)
         }
 
-    private suspend fun writeAppConfigJson(packageName: String, json: JsonObject): Boolean {
+    private suspend fun writeAppConfigJson(packageName: String, json: JsonObject, preserveNulls: Boolean = false): Boolean {
         val path = Paths.appConfigFile(packageName)
-        val content = gson.toJson(json) + "\n"
+        val writer = if (preserveNulls) gson.newBuilder().serializeNulls().create() else gson
+        val content = writer.toJson(json) + "\n"
         val branch = BranchDaemon.isAvailable()
         val temporary = "$path.manager.tmp"
         val isSaved = RootService.writeFile(temporary, content) && RootService.runCommand(
@@ -386,11 +470,16 @@ class ConfigRepository {
         val isFileMonitorEnabled: Boolean = true,
         val isFuseFixerEnabled: Boolean = false,
         val fileMonitorRetentionSeconds: Long = 604800L,
-        val isAutoRedirectNewAppsEnabled: Boolean = false,
+        val autoRedirectSettings: AutoRedirectSettings = AutoRedirectSettings(),
     )
 
     companion object {
         private const val AUTO_REDIRECT_NEW_APPS_KEY = "auto_enable_redirect_for_new_apps"
+        private const val AUTO_REDIRECT_TEMPLATE_ID_KEY = "auto_enable_new_apps_template_id"
+        private val autoRedirectTemplateIdPattern = Regex("[A-Za-z0-9_.-]{1,80}")
+
+        internal fun isSafeAutoRedirectTemplateId(id: String): Boolean = autoRedirectTemplateIdPattern.matches(id)
+
         private val monitorEnabledState = MutableStateFlow<Boolean?>(null)
         val monitorEnabled = monitorEnabledState.asStateFlow()
 
@@ -447,20 +536,25 @@ class ConfigRepository {
             retentionSeconds: Long? = null,
             branch: Boolean = false,
             isAutoRedirectNewAppsEnabled: Boolean? = null,
+            autoRedirectTemplateId: String? = null,
         ): JsonObject {
             val json = if (existing.isNullOrBlank()) JsonObject() else JsonParser.parseString(existing).asJsonObject
-            if (isMonitorEnabled != null || readBoolean(json, "file_monitor_enabled") == null) {
-                json.addProperty("file_monitor_enabled", isMonitorEnabled ?: !branch)
+            val isAutoRedirectEdit = isAutoRedirectNewAppsEnabled != null || autoRedirectTemplateId != null
+            if (!isAutoRedirectEdit || isMonitorEnabled != null || isFuseFixerEnabled != null || retentionSeconds != null) {
+                if (isMonitorEnabled != null || readBoolean(json, "file_monitor_enabled") == null) {
+                    json.addProperty("file_monitor_enabled", isMonitorEnabled ?: !branch)
+                }
+                val fuseKey = if (branch) "fuse_fix_enabled" else "fuse_fixer_enabled"
+                if (isFuseFixerEnabled != null || readBoolean(json, fuseKey) == null) {
+                    json.addProperty(fuseKey, isFuseFixerEnabled ?: branch)
+                }
+                if (branch) json.addProperty("storage_backend_mode", "auto")
+                if (retentionSeconds != null) json.addProperty("file_monitor_retention_seconds", retentionSeconds)
             }
-            val fuseKey = if (branch) "fuse_fix_enabled" else "fuse_fixer_enabled"
-            if (isFuseFixerEnabled != null || readBoolean(json, fuseKey) == null) {
-                json.addProperty(fuseKey, isFuseFixerEnabled ?: branch)
-            }
-            if (branch) json.addProperty("storage_backend_mode", "auto")
-            if (retentionSeconds != null) json.addProperty("file_monitor_retention_seconds", retentionSeconds)
             if (isAutoRedirectNewAppsEnabled != null) {
                 json.addProperty(AUTO_REDIRECT_NEW_APPS_KEY, isAutoRedirectNewAppsEnabled)
             }
+            if (autoRedirectTemplateId != null) json.addProperty(AUTO_REDIRECT_TEMPLATE_ID_KEY, autoRedirectTemplateId)
             return json
         }
 

@@ -54,6 +54,7 @@ import com.storage.redirect.x.data.repository.ConfigRepository
 import com.storage.redirect.x.data.repository.PathBrowserRepository
 import com.storage.redirect.x.data.repository.SharedUidRepository
 import com.storage.redirect.x.data.repository.TemplateApplyMode
+import com.storage.redirect.x.data.repository.TemplateApplyStatus
 import com.storage.redirect.x.data.repository.TemplateRepository
 import com.storage.redirect.x.data.service.BranchDaemon
 import com.storage.redirect.x.ui.component.PAGE_CONTENT_TOP_PADDING
@@ -136,6 +137,7 @@ private fun RuleConfigContent(
     var supportsDirectoryPolicies by remember { mutableStateOf(false) }
     var config by remember { mutableStateOf(RedirectConfig()) }
     var sharedPackages by remember { mutableStateOf<List<String>>(emptyList()) }
+    var sharedUidKnown by remember { mutableStateOf(false) }
     var hasModified by remember { mutableStateOf(false) }
     // 保存锁覆盖完整 I/O，按编辑顺序落盘。
     val saveMutex = remember { Mutex() }
@@ -165,7 +167,7 @@ private fun RuleConfigContent(
     val onReady = LocalPageReady.current
 
     LaunchedEffect(Unit) {
-        sharedUidRepo.load()
+        sharedUidKnown = sharedUidRepo.load()
         sharedPackages = sharedUidRepo.getSharedPackages(packageName)
         config = configRepo.loadPackages(userId, listOf(packageName) + sharedPackages)
         supportsDirectoryPolicies = BranchDaemon.isAvailable()
@@ -269,30 +271,19 @@ private fun RuleConfigContent(
     }
 
     fun applyTemplateToCurrent(template: RedirectTemplate, mode: TemplateApplyMode) {
-        if (template.pathMappings.any { !isPortableMapping(it) }) {
-            clearTemplateSelection()
-            Toast.makeText(context, R.string.rule_config_mapping_template_unsupported, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val result = templateRepo.applyTemplate(config, packageName, sharedPackages, template, mode)
         clearTemplateSelection()
-        val previousConfig = config
-        val previousHasModified = hasModified
-        config = result.config
-        hasModified = true
+        val targets = (listOf(packageName) + sharedPackages).associateWith { !sharedUidKnown || sharedPackages.isNotEmpty() }
+        isLoading = true
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val isSaved = withContext(NonCancellable) {
-                saveMutex.withLock { configRepo.saveAppConfigs(result.config, result.affectedPackages) }
+            val status = withContext(NonCancellable) {
+                saveMutex.withLock { configRepo.applyTemplate(userId, targets, template, mode) }
             }
-            if (!isSaved && config === result.config) {
-                config = previousConfig
-                hasModified = previousHasModified
+            if (status == TemplateApplyStatus.Saved || status == TemplateApplyStatus.WriteFailed) {
+                config = configRepo.loadPackages(userId, targets.keys)
+                hasModified = true
             }
-            Toast.makeText(
-                context,
-                if (isSaved) R.string.apps_template_apply_success else R.string.rule_config_save_failed,
-                Toast.LENGTH_SHORT,
-            ).show()
+            isLoading = false
+            Toast.makeText(context, status.messageId(), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -415,8 +406,12 @@ private fun RuleConfigContent(
                         IconButton(
                             onClick = {
                                 clearTemplateSelection()
-                                templates = templateRepo.loadTemplates()
-                                showTemplatePicker.value = true
+                                scope.launch {
+                                    templateOperation(context) { templateRepo.loadTemplates() }?.let {
+                                        templates = it
+                                        showTemplatePicker.value = true
+                                    }
+                                }
                             },
                             enabled = !isLoading,
                             modifier = Modifier.testTag("rule_config_apply_template"),
@@ -428,10 +423,6 @@ private fun RuleConfigContent(
                         }
                         IconButton(
                             onClick = {
-                                if (allowedPaths.isEmpty() && pathMappings.isEmpty()) {
-                                    Toast.makeText(context, R.string.apps_template_save_failed_empty, Toast.LENGTH_SHORT).show()
-                                    return@IconButton
-                                }
                                 saveTemplateNameInput = decodedAppName
                                 saveTemplateNameError = false
                                 showSaveTemplateDialog.value = true
@@ -746,16 +737,17 @@ private fun RuleConfigContent(
                     saveTemplateNameError = true
                     return@DialogButtonRow false
                 }
-                val currentConfig = config.getAppConfig(packageName) ?: return@DialogButtonRow false
-                val template = templateRepo.createTemplateFromApp(templateName, currentConfig)
-                if (currentConfig.pathMappings.any { !isPortableMapping(it) } ||
-                    template.pathMappings.size != currentConfig.pathMappings.size
-                ) {
-                    Toast.makeText(context, R.string.rule_config_mapping_template_unsupported, Toast.LENGTH_SHORT).show()
-                    return@DialogButtonRow false
+                scope.launch {
+                    val profile = saveMutex.withLock { configRepo.readTemplateProfile(packageName, userId) }
+                    if (profile == null) {
+                        Toast.makeText(context, R.string.templates_snapshot_missing, Toast.LENGTH_SHORT).show()
+                    } else {
+                        templateOperation(context) {
+                            templateRepo.saveTemplate(RedirectTemplate.scoped(templateName, userId, profile))
+                            Toast.makeText(context, R.string.templates_saved, Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
-                templateRepo.saveTemplate(template)
-                Toast.makeText(context, R.string.templates_saved, Toast.LENGTH_SHORT).show()
                 true
             },
         )
@@ -975,7 +967,7 @@ internal fun DialogButtonRow(
     }
 }
 
-private fun MappingProblem.messageId(): Int = when (this) {
+internal fun MappingProblem.messageId(): Int = when (this) {
     MappingProblem.Empty -> R.string.rule_config_error_empty
     MappingProblem.Absolute -> R.string.rule_config_error_absolute
     MappingProblem.Unsafe -> R.string.rule_config_mapping_unsafe

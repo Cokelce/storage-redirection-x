@@ -122,7 +122,6 @@
     <string name="apps_template_shared_uid_confirm_title">Sync shared UID apps?</string>
     <string name="apps_template_shared_uid_confirm_summary">This app shares UID with the following apps. The template will be applied to them too; cancel means no template will be applied:</string>
     <string name="apps_template_apply_success">Template applied</string>
-    <string name="apps_template_save_failed_empty">Current app has no rules to save</string>
     <plurals name="apps_selected_count">
         <item quantity="one">%1$d selected</item>
         <item quantity="other">%1$d selected</item>
@@ -179,7 +178,6 @@
     <string name="rule_config_mapping_legacy_conflict">This mapping would link to an existing rule outside the supported path boundaries.</string>
     <string name="rule_config_mapping_backend">This mapping requires the SRX-R backend.</string>
     <string name="rule_config_mapping_shared_conflict">These mappings cannot be synchronized without replacing or copying a shared-UID package’s rules.</string>
-    <string name="rule_config_mapping_template_unsupported">These mappings cannot be exported to a reusable template without losing rules.</string>
     <string name="rule_config_no_paths">No allowed paths configured</string>
     <string name="rule_config_no_mappings">No mappings configured</string>
     <string name="rule_config_restart_hint">Changes will automatically stop the target app to take effect</string>

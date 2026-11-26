@@ -38,6 +38,7 @@ import com.storage.redirect.x.data.provider.AppListProvider
 import com.storage.redirect.x.data.repository.ConfigRepository
 import com.storage.redirect.x.data.repository.SharedUidRepository
 import com.storage.redirect.x.data.repository.TemplateApplyMode
+import com.storage.redirect.x.data.repository.TemplateApplyStatus
 import com.storage.redirect.x.data.repository.TemplateRepository
 import com.storage.redirect.x.data.service.RootService
 import com.storage.redirect.x.data.service.SystemUser
@@ -171,7 +172,7 @@ fun AppsPage(
     var configLoaded by remember { mutableStateOf(false) }
     var config by remember { mutableStateOf(RedirectConfig(userId = callingUserId)) }
     var usersRevision by remember { mutableIntStateOf(0) }
-    var templates by remember { mutableStateOf(templateRepo.loadTemplates()) }
+    var templates by remember { mutableStateOf<List<RedirectTemplate>>(emptyList()) }
     val selectedAppsForBatch = remember { mutableStateListOf<AppInfo>() }
     var selectedTemplateForApply by remember { mutableStateOf<RedirectTemplate?>(null) }
     var pendingApplyMode by remember { mutableStateOf<TemplateApplyMode?>(null) }
@@ -181,6 +182,7 @@ fun AppsPage(
     val showRestoreRulesDialog = remember { mutableStateOf(false) }
     var sharedPackagesForSelectedApp by remember { mutableStateOf<List<String>>(emptyList()) }
     var sharedUidPackageSet by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sharedUidKnownFor by remember { mutableStateOf<AppListRequest?>(null) }
     var pendingTemplateSaveJob by remember { mutableStateOf<Job?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     val isBatchSelectionMode = selectedAppsForBatch.isNotEmpty()
@@ -281,7 +283,6 @@ fun AppsPage(
         if (request === activeRequest) {
             config = loadedConfig
             configLoaded = true
-            templates = templateRepo.loadTemplates()
         }
     }
 
@@ -291,6 +292,7 @@ fun AppsPage(
         if (repo.load() && request === activeRequest) {
             coroutineContext.ensureActive()
             sharedUidRepo = repo
+            sharedUidKnownFor = activeRequest
             sharedUidPackageSet = repo.allSharedUidPackages()
         }
     }
@@ -337,39 +339,44 @@ fun AppsPage(
         }
     }
 
-    fun requestTemplateApply(template: RedirectTemplate, mode: TemplateApplyMode) {
-        val targetApps = selectedAppsForBatch.toList()
-        if (targetApps.isEmpty()) return
-
-        selectedTemplateForApply = template
-        pendingApplyMode = mode
-        val sharedPackages = targetApps
-            .flatMap { sharedUidRepo.getSharedPackages(it.packageName) }
-            .distinct()
-            .filterNot { packageName -> targetApps.any { it.packageName == packageName } }
-        sharedPackagesForSelectedApp = sharedPackages
-        if (sharedPackages.isNotEmpty()) {
-            showSharedUidConfirmDialog.value = true
-            return
+    fun applyTemplateToBatch(targetApps: List<AppInfo>, template: RedirectTemplate, mode: TemplateApplyMode) {
+        val sourceRequest = request
+        if (!configLoaded || targetApps.any { it.userId != sourceRequest.userId }) return
+        val targets = linkedMapOf<String, Boolean>()
+        for (app in targetApps) {
+            val peers = sharedUidRepo.getSharedPackages(app.packageName)
+            targets[app.packageName] = sharedUidKnownFor !== sourceRequest || peers.isNotEmpty()
+            peers.forEach { targets[it] = true }
         }
-
-        var nextConfig = config
-        val affectedPackages = linkedSetOf<String>()
-        for (targetApp in targetApps) {
-            val result = templateRepo.applyTemplate(nextConfig, targetApp.packageName, emptyList(), template, mode)
-            nextConfig = result.config
-            affectedPackages.addAll(result.affectedPackages)
-        }
+        showSharedUidConfirmDialog.value = false
         selectedAppsForBatch.clear()
         selectedTemplateForApply = null
         pendingApplyMode = null
-        saveConfigForTemplate(nextConfig, affectedPackages) { saved ->
-            Toast.makeText(
-                context,
-                if (saved) R.string.apps_template_apply_success else R.string.rule_config_save_failed,
-                Toast.LENGTH_SHORT,
-            ).show()
+        scope.launch {
+            pendingTemplateSaveJob?.join()
+            if (request !== sourceRequest) return@launch
+            val status = configRepo.applyTemplate(sourceRequest.userId, targets, template, mode)
+            if ((status == TemplateApplyStatus.Saved || status == TemplateApplyStatus.WriteFailed) && request === sourceRequest) {
+                val updated = configRepo.loadPackages(sourceRequest.userId, targets.keys)
+                if (request === sourceRequest) updated.appConfigs.forEach { config = config.replaceAppConfig(it) }
+            }
+            Toast.makeText(context, status.messageId(), Toast.LENGTH_SHORT).show()
         }
+    }
+
+    fun requestTemplateApply(template: RedirectTemplate, mode: TemplateApplyMode) {
+        val targetApps = selectedAppsForBatch.toList()
+        if (targetApps.isEmpty() || !configLoaded || targetApps.any { it.userId != request.userId }) return
+
+        selectedTemplateForApply = template
+        pendingApplyMode = mode
+        val sharedPackages = targetApps.flatMap { sharedUidRepo.getSharedPackages(it.packageName) }.distinct()
+        sharedPackagesForSelectedApp = sharedPackages.filterNot { peer -> targetApps.any { it.packageName == peer } }
+        if (sharedPackagesForSelectedApp.isNotEmpty()) {
+            showSharedUidConfirmDialog.value = true
+            return
+        }
+        applyTemplateToBatch(targetApps, template, mode)
     }
 
     fun confirmRestoreRulesForBatch() {
@@ -407,25 +414,7 @@ fun AppsPage(
         if (targetApps.isEmpty()) return
         val template = selectedTemplateForApply ?: return
         val mode = pendingApplyMode ?: return
-        var nextConfig = config
-        val affectedPackages = linkedSetOf<String>()
-        for (targetApp in targetApps) {
-            val sharedPackages = sharedUidRepo.getSharedPackages(targetApp.packageName)
-            val result = templateRepo.applyTemplate(nextConfig, targetApp.packageName, sharedPackages, template, mode)
-            nextConfig = result.config
-            affectedPackages.addAll(result.affectedPackages)
-        }
-        showSharedUidConfirmDialog.value = false
-        selectedAppsForBatch.clear()
-        selectedTemplateForApply = null
-        pendingApplyMode = null
-        saveConfigForTemplate(nextConfig, affectedPackages) { saved ->
-            Toast.makeText(
-                context,
-                if (saved) R.string.apps_template_apply_success else R.string.rule_config_save_failed,
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
+        applyTemplateToBatch(targetApps, template, mode)
     }
 
     val redirected = remember(config.redirectApps) { config.redirectApps.toHashSet() }
@@ -559,8 +548,12 @@ fun AppsPage(
         },
         onOpenTemplates = onTemplatesClick,
         onShowTemplatePicker = {
-            templates = templateRepo.loadTemplates()
-            showTemplatePicker.value = true
+            scope.launch {
+                templateOperation(context) { templateRepo.loadTemplates() }?.let {
+                    templates = it
+                    showTemplatePicker.value = true
+                }
+            }
         },
         onShowRestoreRules = { showRestoreRulesDialog.value = true },
         onConfirmRestoreRules = { confirmRestoreRulesForBatch() },

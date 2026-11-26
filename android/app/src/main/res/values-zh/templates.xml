@@ -1,0 +1,13 @@
+<resources>
+    <string name="templates_import_json">导入 templates.json（替换同 ID 模板）</string>
+    <string name="templates_export_json">导出 templates.json</string>
+    <string name="templates_import_done">模板已导入</string>
+    <string name="templates_exchange_failed">无法读取或写入模板文件</string>
+    <string name="templates_profile_user">模板用户配置</string>
+    <string name="templates_profile_users">用户：%1$s</string>
+    <string name="templates_profile_portable">适用于任意当前所选用户</string>
+    <string name="templates_missing_user">此模板没有当前所选 Android 用户的规则</string>
+    <string name="templates_rules_unsupported">模板中有规则与目标应用、已有规则或当前后端不兼容，未应用任何更改。</string>
+    <string name="templates_write_failed">模板写入失败，部分应用可能已更新</string>
+    <string name="templates_snapshot_missing">无法读取该用户已保存的规则</string>
+</resources>

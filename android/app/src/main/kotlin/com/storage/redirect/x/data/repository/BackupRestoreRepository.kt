@@ -2,22 +2,19 @@ package com.storage.redirect.x.data.repository
 
 import android.content.ContentResolver
 import android.net.Uri
-import android.util.Base64
-import com.google.gson.GsonBuilder
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
-import com.storage.redirect.x.data.model.AppRedirectConfig
+import com.storage.redirect.x.BuildConfig
+import com.storage.redirect.x.data.cache.AppPreferences
 import com.storage.redirect.x.data.service.RootService
 import com.storage.redirect.x.util.Logger
 import com.storage.redirect.x.util.Paths
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayInputStream
-import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
-import java.util.zip.ZipInputStream
 
 data class BackupExportResult(
     val isSuccess: Boolean,
@@ -27,337 +24,147 @@ data class BackupExportResult(
 data class RestoreResult(
     val isSuccess: Boolean,
     val restoredPackageCount: Int,
+    val isLegacy: Boolean = false,
+    val hasPreservedUiPreferences: Boolean = false,
 )
 
-// 备份与还原仓库：负责包名配置的导出与恢复。
 class BackupRestoreRepository {
-
-    private val gson = GsonBuilder().setPrettyPrinting().create()
-    private val packageNameRegex = Regex("^[A-Za-z0-9_.]+$")
-    private val templateRepo = TemplateRepository()
-
-    // 备份所有包名配置到统一文件。
-    suspend fun backupPackageConfigs(): BackupExportResult {
-        if (!RootService.isRootAvailable()) {
-            Logger.warn("Backup package configs failed: root unavailable")
-            return BackupExportResult(isSuccess = false, packageCount = 0)
-        }
-
-        if (!RootService.runCommand("mkdir -p ${Paths.BACKUP_DIR}").isSuccess) {
-            Logger.error("Backup package configs failed: cannot create backup directory")
-            return BackupExportResult(isSuccess = false, packageCount = 0)
-        }
-
-        val backupJson = JsonObject().apply {
-            addProperty("version", 1)
-            addProperty("created_at", System.currentTimeMillis())
-        }
-        val packagesObj = JsonObject()
-
-        val listResult = RootService.runCommand("ls ${Paths.APPS_CONFIG_DIR}/*.json 2>/dev/null")
-        if (listResult.isSuccess) {
-            val configPaths = listResult.stdout.trim().lines()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && it.endsWith(".json") }
-
-            for (configPath in configPaths) {
-                val fileName = configPath.substringAfterLast('/')
-                val packageName = fileName.removeSuffix(".json")
-                if (!packageNameRegex.matches(packageName)) {
-                    Logger.warn("Skip invalid package config: $packageName")
-                    continue
-                }
-
-                val content = RootService.readFile(configPath)
-                if (content.isNullOrBlank()) {
-                    Logger.warn("Skip empty config file: $configPath")
-                    continue
-                }
-
-                val encoded = Base64.encodeToString(content.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-                packagesObj.addProperty(packageName, encoded)
-            }
-        }
-
-        backupJson.add("packages", packagesObj)
-        backupJson.add("templates", templateRepo.templatesToBackupJson())
-        val backupContent = gson.toJson(backupJson) + "\n"
-        val packageCount = packagesObj.entrySet().size
-        val isSuccess = RootService.writeFile(Paths.APPS_CONFIG_BACKUP_FILE, backupContent)
-        if (isSuccess) {
-            Logger.info("Backup package configs succeeded: ${Paths.APPS_CONFIG_BACKUP_FILE}, packageCount=$packageCount")
-        } else {
-            Logger.error("Backup package configs failed: write backup file failed")
-        }
-        return BackupExportResult(isSuccess = isSuccess, packageCount = packageCount)
+    suspend fun backupPackageConfigs(): BackupExportResult = operation(BackupExportResult(false, 0)) {
+        val data = readSnapshot()
+        val bytes = BackupArchive.encode(data, BuildConfig.VERSION_NAME)
+        BackupFiles.publish(mapOf(CACHE_FILE to bytes))
+        BackupExportResult(true, data.getAsJsonObject("apps").size())
     }
 
-    // 导出包名配置备份到 SAF 选中的 ZIP 文件。
-    suspend fun exportPackageConfigsZip(contentResolver: ContentResolver, outputUri: Uri): BackupExportResult {
-        if (!RootService.isRootAvailable()) {
-            Logger.warn("Export package configs failed: root unavailable")
-            return BackupExportResult(isSuccess = false, packageCount = 0)
+    suspend fun exportPackageConfigsZip(contentResolver: ContentResolver, outputUri: Uri): BackupExportResult =
+        operation(BackupExportResult(false, 0)) {
+            val data = readSnapshot()
+            val bytes = BackupArchive.encode(data, BuildConfig.VERSION_NAME)
+            BackupFiles.publish(mapOf(CACHE_FILE to bytes))
+            val output = checkNotNull(contentResolver.openOutputStream(outputUri, "wt")) { "Cannot open backup destination" }
+            output.use { BackupArchive.writeZip(it, bytes) }
+            BackupExportResult(true, data.getAsJsonObject("apps").size())
         }
 
-        val backupResult = backupPackageConfigs()
-        if (!backupResult.isSuccess) {
-            Logger.error("Export package configs failed: local backup generation failed")
-            return backupResult
+    suspend fun restorePackageConfigs(): RestoreResult = operation(RestoreResult(false, 0)) {
+        val bytes = BackupFiles.readOptional("${Paths.CONFIG_DIR}/$CACHE_FILE")
+            ?: BackupFiles.readOptional(Paths.APPS_CONFIG_BACKUP_FILE)
+            ?: error("Local backup missing")
+        restore(BackupArchive.decode(bytes), bytes)
+    }
+
+    suspend fun restorePackageConfigsFromUri(contentResolver: ContentResolver, inputUri: Uri): RestoreResult =
+        operation(RestoreResult(false, 0)) {
+            val input = checkNotNull(contentResolver.openInputStream(inputUri)) { "Cannot open backup source" }
+            val (bytes, snapshot) = input.use { BackupArchive.read(it) }
+            restore(snapshot, bytes)
         }
 
-        val backupContent = RootService.readFile(Paths.APPS_CONFIG_BACKUP_FILE)
-        if (backupContent.isNullOrBlank()) {
-            Logger.error("Export package configs failed: local backup content is empty")
-            return BackupExportResult(isSuccess = false, packageCount = backupResult.packageCount)
+    private suspend fun readSnapshot(): JsonObject {
+        val data = BackupFiles.readOptional("${Paths.CONFIG_DIR}/$EXTRA_FILE")?.let(BackupArchive::parseObject)
+            ?: JsonObject()
+        check(data.keySet().none { it in BackupArchive.sections }) { "Invalid backup metadata cache" }
+        var remaining = BackupArchive.MAX_BYTES - BackupArchive.jsonBytes(data).size
+        suspend fun read(path: String): ByteArray? = BackupFiles.readOptional(path, remaining)?.also { remaining -= it.size }
+        for ((section, name) in configFiles) {
+            if (section == "templates") continue
+            read("${Paths.CONFIG_DIR}/$name")?.let { data.add(section, BackupArchive.parseObject(it)) }
         }
+        val diskTemplates = read("${Paths.CONFIG_DIR}/${configFiles.getValue("templates")}")
+            ?.let { requireNotNull(BackupArchive.parseObject(it).getAsJsonArray("templates")) }
+        data.add("templates", diskTemplates ?: if (com.storage.redirect.x.data.service.BranchDaemon.isAvailable()) {
+            // Initialize/migrate through the same repository as the template editor.
+            TemplateRepository().loadInstallTemplates()
+            read("${Paths.CONFIG_DIR}/${configFiles.getValue("templates")}")
+                ?.let { requireNotNull(BackupArchive.parseObject(it).getAsJsonArray("templates")) } ?: JsonArray()
+        } else combineTemplates(null))
+        val apps = JsonObject()
+        for (name in BackupFiles.listPackages()) {
+            val bytes = checkNotNull(read(Paths.appConfigFile(name))) { "App configuration disappeared during backup" }
+            apps.add(name, BackupArchive.parseObject(bytes))
+        }
+        data.add("apps", apps)
+        return data
+    }
 
-        val zipSuccess = withContext(Dispatchers.IO) {
+    private fun combineTemplates(onDisk: JsonArray?): JsonArray {
+        val legacy = AppPreferences.getString(TEMPLATE_PREF)
+        require(legacy.length <= BackupArchive.MAX_BYTES) { "Android templates exceed backup limit" }
+        val local = if (legacy.isBlank()) JsonArray() else {
+            val root = BackupJson.parse(legacy)
+            if (root.isJsonArray) root.asJsonArray else requireNotNull(root.asJsonObject.getAsJsonArray("templates"))
+        }
+        val byId = linkedMapOf<String, JsonObject>()
+        for (source in listOfNotNull(onDisk, local)) {
+            val seen = mutableSetOf<String>()
+            for (raw in BackupArchive.convertTemplates(source)) {
+                val template = raw.asJsonObject
+                val id = template.get("id").asString
+                check(seen.add(id)) { "Duplicate template ID" }
+                val previous = byId.putIfAbsent(id, template)
+                check(previous == null || BackupJson.storage(previous) == BackupJson.storage(template) ||
+                    BackupJson.canonical(previous) == BackupJson.canonical(template)) {
+                    "Android and WebUI templates with the same ID differ"
+                }
+            }
+        }
+        return JsonArray().apply { byId.values.forEach { add(it) } }
+    }
+
+    private suspend fun restore(snapshot: BackupArchive.Snapshot, original: ByteArray): RestoreResult {
+        val data = snapshot.data
+        val files = linkedMapOf(CACHE_FILE to original)
+        for ((key, name) in configFiles) {
+            val value = data.get(key) ?: continue
+            files[name] = BackupArchive.jsonBytes(if (key == "templates") {
+                JsonObject().apply { add("templates", value) }
+            } else value)
+        }
+        val extra = JsonObject().apply {
+            for ((key, value) in data.entrySet()) if (key !in BackupArchive.sections) add(key, value)
+        }
+        if (!snapshot.isLegacy) files[EXTRA_FILE] = BackupArchive.jsonBytes(extra)
+        for ((name, config) in snapshot.apps.entrySet()) {
+            files["apps/$name.json"] = BackupArchive.jsonBytes(config)
+        }
+        // 所有部分验证完成后才发布。旧包未携带的部分不覆盖。
+        withContext(NonCancellable) {
+            BackupFiles.publish(files, replaceApps = true)
+            data.getAsJsonArray("templates")?.takeUnless {
+                com.storage.redirect.x.data.service.BranchDaemon.isAvailable()
+            }?.let { templates ->
+                val document = JsonObject().apply {
+                    addProperty("version", 1)
+                    add("templates", templates)
+                }
+                AppPreferences.put(TEMPLATE_PREF, BackupJson.storage(document))
+            }
+        }
+        return RestoreResult(true, snapshot.apps.size(), snapshot.isLegacy, extra.has("ui"))
+    }
+
+    private suspend fun <T> operation(failure: T, action: suspend () -> T): T = withContext(Dispatchers.IO) {
+        operationMutex.withLock {
             try {
-                val outputStream = contentResolver.openOutputStream(outputUri, "w")
-                if (outputStream == null) {
-                    Logger.error("Export package configs failed: cannot open output stream")
-                    return@withContext false
-                }
-
-                outputStream.use { stream ->
-                    ZipOutputStream(BufferedOutputStream(stream)).use { zip ->
-                        val entry = ZipEntry(Paths.APPS_CONFIG_BACKUP_FILE.substringAfterLast('/'))
-                        zip.putNextEntry(entry)
-                        zip.write(backupContent.toByteArray(Charsets.UTF_8))
-                        zip.closeEntry()
-                    }
-                }
-
-                Logger.info("Export package configs ZIP succeeded: $outputUri")
-                true
+                if (RootService.isRootAvailable()) action() else failure
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Logger.error("Export package configs ZIP failed", e)
-                false
-            }
-        }
-
-        return BackupExportResult(isSuccess = zipSuccess, packageCount = backupResult.packageCount)
-    }
-
-    // 从本地备份文件恢复包名配置。
-    suspend fun restorePackageConfigs(): RestoreResult {
-        if (!RootService.isRootAvailable()) {
-            Logger.warn("Restore package configs failed: root unavailable")
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-
-        val backupContent = RootService.readFile(Paths.APPS_CONFIG_BACKUP_FILE)
-        if (backupContent.isNullOrBlank()) {
-            Logger.error("Restore package configs failed: backup file missing or empty")
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-
-        return restorePackageConfigsFromContent(backupContent, Paths.APPS_CONFIG_BACKUP_FILE)
-    }
-
-    // 从 SAF 选中的备份文件恢复包名配置。
-    suspend fun restorePackageConfigsFromUri(contentResolver: ContentResolver, inputUri: Uri): RestoreResult {
-        if (!RootService.isRootAvailable()) {
-            Logger.warn("Restore package configs failed: root unavailable")
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-
-        val backupContent = loadBackupContentFromUri(contentResolver, inputUri)
-        if (backupContent.isNullOrBlank()) {
-            Logger.error("Restore package configs failed: selected file is empty or unsupported: $inputUri")
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-
-        val normalizedContent = ensureTrailingNewline(backupContent)
-        val restoreResult = restorePackageConfigsFromContent(normalizedContent, inputUri.toString())
-        if (!restoreResult.isSuccess) {
-            return restoreResult
-        }
-
-        val prepareBackupDirResult = RootService.runCommand("mkdir -p ${Paths.BACKUP_DIR}")
-        if (!prepareBackupDirResult.isSuccess) {
-            Logger.warn("Restore package configs: cannot create backup directory, skip local backup cache refresh")
-        } else if (!RootService.writeFile(Paths.APPS_CONFIG_BACKUP_FILE, normalizedContent)) {
-            Logger.warn("Restore package configs: cannot refresh local backup cache")
-        }
-
-        return restoreResult
-    }
-
-    private suspend fun loadBackupContentFromUri(contentResolver: ContentResolver, inputUri: Uri): String? {
-        return withContext(Dispatchers.IO) {
-            try {
-                val inputStream = contentResolver.openInputStream(inputUri)
-                if (inputStream == null) {
-                    Logger.error("Restore package configs failed: cannot open input stream: $inputUri")
-                    return@withContext null
-                }
-
-                val bytes = inputStream.use { it.readBytes() }
-                if (bytes.isEmpty()) {
-                    return@withContext null
-                }
-
-                extractBackupJsonFromZip(bytes)?.let { return@withContext it }
-                if (looksLikeZip(bytes)) {
-                    return@withContext null
-                }
-
-                val text = bytes.toString(Charsets.UTF_8)
-                if (text.isBlank()) {
-                    return@withContext null
-                }
-                text
-            } catch (e: Exception) {
-                Logger.error("Restore package configs failed: read selected file error", e)
-                null
+                Logger.error("Backup or restore failed", e)
+                failure
             }
         }
     }
 
-    private fun extractBackupJsonFromZip(zipBytes: ByteArray): String? {
-        if (!looksLikeZip(zipBytes)) {
-            return null
-        }
-
-        val targetName = Paths.APPS_CONFIG_BACKUP_FILE.substringAfterLast('/')
-        try {
-            ZipInputStream(ByteArrayInputStream(zipBytes)).use { zip ->
-                var fallbackJson: String? = null
-                var entry = zip.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory) {
-                        val entryContent = readCurrentZipEntryToString(zip)
-                        if (!entryContent.isNullOrBlank()) {
-                            val entryName = entry.name.substringAfterLast('/')
-                            if (entryName == targetName) {
-                                return entryContent
-                            }
-                            if (entryName.endsWith(".json") && fallbackJson == null) {
-                                fallbackJson = entryContent
-                            }
-                        }
-                    }
-                    zip.closeEntry()
-                    entry = zip.nextEntry
-                }
-                return fallbackJson
-            }
-        } catch (e: Exception) {
-            Logger.error("Restore package configs failed: parse ZIP error", e)
-            return null
-        }
-    }
-
-    private fun readCurrentZipEntryToString(zip: ZipInputStream): String? {
-        val output = ByteArrayOutputStream()
-        zip.copyTo(output)
-        val content = output.toString(Charsets.UTF_8.name())
-        if (content.isBlank()) {
-            return null
-        }
-        return content
-    }
-
-    private fun looksLikeZip(bytes: ByteArray): Boolean {
-        if (bytes.size < 4) {
-            return false
-        }
-        return bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
-    }
-
-    private fun ensureTrailingNewline(content: String): String {
-        return if (content.endsWith("\n")) content else "$content\n"
-    }
-
-    private fun isValidPackageConfigContent(packageName: String, content: String): Boolean {
-        return try {
-            val json = JsonParser.parseString(content).asJsonObject
-            val users = json.getAsJsonObject("users") ?: return false
-            users.entrySet().isNotEmpty() && users.entrySet().all { (_, userElement) ->
-                userElement.isJsonObject && runCatching {
-                    AppRedirectConfig.fromUserJson(packageName, userElement.asJsonObject)
-                }.isSuccess
-            }
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private suspend fun restorePackageConfigsFromContent(backupContent: String, source: String): RestoreResult {
-        val backupJson = try {
-            JsonParser.parseString(backupContent).asJsonObject
-        } catch (e: Exception) {
-            Logger.error("Restore package configs failed: invalid backup file format", e)
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-        if (!backupJson.has("packages") || !backupJson.get("packages").isJsonObject) {
-            Logger.warn("Restore package configs failed: missing packages object")
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-        val packagesObj = backupJson.getAsJsonObject("packages")
-
-        data class RestorePayload(
-            val content: String,
+    private companion object {
+        const val CACHE_FILE = ".manager-backup.json"
+        const val EXTRA_FILE = ".backup-extra.json"
+        const val TEMPLATE_PREF = "redirect_templates"
+        val operationMutex = Mutex()
+        val configFiles = mapOf(
+            "global" to "global.json",
+            "templates" to "templates.json",
+            "monitor_filters" to "file_monitor_filters.json",
         )
-
-        val payloads = linkedMapOf<String, RestorePayload>()
-
-        for ((packageName, encodedElement) in packagesObj.entrySet()) {
-            if (!packageNameRegex.matches(packageName)) {
-                Logger.warn("Restore package configs failed: invalid package name $packageName")
-                return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-            }
-            if (!encodedElement.isJsonPrimitive || !encodedElement.asJsonPrimitive.isString) {
-                Logger.warn("Restore package configs failed: invalid package data format $packageName")
-                return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-            }
-
-            val decoded = try {
-                val bytes = Base64.decode(encodedElement.asString, Base64.DEFAULT)
-                bytes.toString(Charsets.UTF_8)
-            } catch (e: Exception) {
-                Logger.error("Restore package configs failed: Base64 decode failed $packageName", e)
-                return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-            }
-            if (!isValidPackageConfigContent(packageName, decoded)) {
-                Logger.warn("Restore package configs failed: invalid package config content $packageName")
-                return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-            }
-
-            val normalizedContent = if (decoded.endsWith("\n")) decoded else "$decoded\n"
-            payloads[packageName] = RestorePayload(
-                content = normalizedContent,
-            )
-        }
-
-        val tempDir = "${Paths.CONFIG_DIR}/apps.restore_tmp"
-        val prepareResult = RootService.runCommand("rm -rf $tempDir && mkdir -p $tempDir")
-        if (!prepareResult.isSuccess) {
-            Logger.error("Restore package configs failed: cannot prepare temp directory")
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-
-        var restoredPackageCount = 0
-        for ((packageName, payload) in payloads) {
-            if (!RootService.writeFile("$tempDir/$packageName.json", payload.content)) {
-                RootService.runCommand("rm -rf $tempDir")
-                Logger.error("Restore package configs failed: write temp failed $packageName")
-                return RestoreResult(isSuccess = false, restoredPackageCount = restoredPackageCount)
-            }
-            restoredPackageCount++
-        }
-
-        val replaceResult = RootService.runCommand("mkdir -p ${Paths.CONFIG_DIR} && rm -rf ${Paths.APPS_CONFIG_DIR} && mv $tempDir ${Paths.APPS_CONFIG_DIR}")
-        if (!replaceResult.isSuccess) {
-            RootService.runCommand("rm -rf $tempDir")
-            Logger.error("Restore package configs failed: cannot replace config directory")
-            return RestoreResult(isSuccess = false, restoredPackageCount = 0)
-        }
-
-        templateRepo.restoreTemplatesFromBackup(backupJson)
-
-        Logger.info("Restore package configs succeeded: source=${source}, restored=${restoredPackageCount}")
-        return RestoreResult(isSuccess = true, restoredPackageCount = restoredPackageCount)
     }
 }

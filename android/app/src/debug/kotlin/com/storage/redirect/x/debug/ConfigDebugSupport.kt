@@ -93,7 +93,7 @@ private suspend fun readDebugConfigFile(path: String): String? {
     return result.stdout.removePrefix(marker)
 }
 
-private suspend fun Context.backupDebugAppConfigs(command: String, packageNames: Set<String>): String? {
+internal suspend fun Context.backupDebugAppConfigs(command: String, packageNames: Set<String>): String? {
     val contentsByFileName = linkedMapOf<String, String>()
     for (name in packageNames) {
         readDebugConfigFile(Paths.appConfigFile(name))?.let { contentsByFileName["$name.json"] = it }

@@ -105,13 +105,15 @@ object RootService {
 
     private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
-    suspend fun runCommand(command: String): CommandResult = withContext(Dispatchers.IO) {
+    suspend fun runCommand(command: String, input: String? = null): CommandResult = withContext(Dispatchers.IO) {
         try {
             val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
-            process.outputStream.close()
             val (stdout, stderr) = coroutineScope {
+                val writer = async { process.outputStream.bufferedWriter(Charsets.UTF_8).use { if (input != null) it.write(input) } }
                 val errorOutput = async { process.errorStream.bufferedReader().use { it.readText() } }
-                process.inputStream.bufferedReader().use { it.readText() } to errorOutput.await()
+                val output = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                writer.await()
+                output to errorOutput.await()
             }
             val exitCode = process.waitFor()
             if (exitCode != 0) {

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -16,7 +17,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -24,6 +28,8 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.storage.redirect.x.BuildConfig
 import com.storage.redirect.x.R
@@ -47,6 +53,7 @@ import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
 @SuppressLint("LocalContextGetResourceValueCall")
@@ -62,12 +69,19 @@ fun SettingsPage(
     val settingsViewModel: SettingsViewModel = viewModel()
     val uiState by settingsViewModel.uiState.collectAsState()
 
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { settingsViewModel.refreshRootStatus() }
+
     LaunchedEffect(settingsViewModel) {
         settingsViewModel.events.collect { event ->
             when (event) {
                 SettingsUiEvent.SaveFailed -> Toast.makeText(
                     context,
                     resources.getString(R.string.file_monitor_save_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                SettingsUiEvent.AutoRedirectSaveFailed -> Toast.makeText(
+                    context,
+                    resources.getString(R.string.settings_new_apps_save_failed),
                     Toast.LENGTH_SHORT,
                 ).show()
                 is SettingsUiEvent.BackupFinished -> {
@@ -277,10 +291,13 @@ private fun SettingsPageMiuix(
                     SwitchPreference(
                         title = stringResource(R.string.settings_auto_redirect_new_apps),
                         summary = stringResource(R.string.settings_auto_redirect_new_apps_desc),
-                        checked = uiState.isAutoRedirectNewAppsEnabled,
+                        checked = uiState.autoRedirectSettings.isEnabled,
                         enabled = canOperateRoot,
                         onCheckedChange = settingsViewModel::setAutoRedirectNewApps,
                     )
+                    if (uiState.autoRedirectSettings.isEnabled) {
+                        AutoRedirectTemplatePreference(settingsViewModel, uiState, canOperateRoot)
+                    }
                 }
 
                 ArrowPreference(
@@ -348,6 +365,58 @@ private fun SettingsPageMiuix(
             }
 
             Spacer(Modifier.height(PAGE_GROUP_GAP + bottomInnerPadding))
+        }
+    }
+}
+
+@Composable
+private fun AutoRedirectTemplatePreference(
+    viewModel: SettingsViewModel,
+    state: SettingsUiState,
+    enabled: Boolean,
+) {
+    var showPicker by remember { mutableStateOf(false) }
+    val templateId = state.autoRedirectSettings.templateId
+    val defaultRule = stringResource(R.string.settings_new_apps_default_rule)
+    val selectedTemplate = state.autoRedirectTemplates?.firstOrNull { it.id == templateId }
+    val summary = when {
+        selectedTemplate != null -> stringResource(R.string.settings_new_apps_using_template, selectedTemplate.name)
+        state.autoRedirectTemplates == null -> stringResource(R.string.settings_new_apps_templates_unavailable)
+        templateId.isNotEmpty() -> stringResource(R.string.settings_new_apps_missing_template, templateId)
+        else -> defaultRule
+    }
+    val title = stringResource(R.string.settings_new_apps_template)
+    ArrowPreference(
+        title = title,
+        summary = summary,
+        enabled = enabled,
+        onClick = { viewModel.openAutoRedirectTemplatePicker { showPicker = true } },
+        modifier = Modifier.testTag("settings_new_apps_template"),
+    )
+    WindowDialog(show = showPicker, title = title, onDismissRequest = { showPicker = false }) {
+        Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+            ArrowPreference(
+                title = defaultRule,
+                summary = if (templateId.isEmpty()) stringResource(R.string.settings_new_apps_current_rule) else null,
+                enabled = enabled,
+                onClick = {
+                    showPicker = false
+                    if (templateId.isNotEmpty()) viewModel.setAutoRedirectTemplate("")
+                },
+            )
+            state.autoRedirectTemplates.orEmpty().forEach { template ->
+                ArrowPreference(
+                    title = template.name,
+                    summary = if (template.id == templateId) {
+                        stringResource(R.string.settings_new_apps_current_rule)
+                    } else null,
+                    enabled = enabled,
+                    onClick = {
+                        showPicker = false
+                        if (template.id != templateId) viewModel.setAutoRedirectTemplate(template.id)
+                    },
+                )
+            }
         }
     }
 }

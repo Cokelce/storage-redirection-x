@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_new_apps_template">新应用自动配置模板</string>
+    <string name="settings_new_apps_default_rule">仅开启重定向（不附加规则）</string>
+    <string name="settings_new_apps_using_template">使用模板：%1$s</string>
+    <string name="settings_new_apps_missing_template">找不到模板（%1$s）。请改选其他模板或默认规则，以恢复自动重定向。</string>
+    <string name="settings_new_apps_current_rule">当前选中</string>
+    <string name="settings_new_apps_save_failed">无法保存新应用重定向设置。</string>
+    <string name="settings_new_apps_templates_unavailable">无法读取模板库，仍可选择默认规则。</string>
+</resources>

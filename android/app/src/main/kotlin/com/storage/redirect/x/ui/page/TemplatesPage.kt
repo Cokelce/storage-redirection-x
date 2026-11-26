@@ -1,6 +1,21 @@
 package com.storage.redirect.x.ui.page
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.key
+import androidx.compose.runtime.rememberCoroutineScope
+import com.storage.redirect.x.data.model.AppRedirectConfig
+import com.storage.redirect.x.data.model.MappingEdit
+import com.storage.redirect.x.data.model.editMapping
+import com.storage.redirect.x.data.repository.TemplateApplyStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
+import com.google.gson.JsonArray
+import com.google.gson.JsonParseException
+import java.io.IOException
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,8 +29,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -32,7 +49,6 @@ import com.storage.redirect.x.ui.icon.AppIcons
 import com.storage.redirect.x.data.model.PathValidationResult
 import com.storage.redirect.x.data.model.RedirectConfig
 import com.storage.redirect.x.data.model.RedirectTemplate
-import com.storage.redirect.x.data.model.StoragePathMapping
 import com.storage.redirect.x.data.repository.PathBrowserRepository
 import com.storage.redirect.x.data.repository.TemplateRepository
 import com.storage.redirect.x.ui.component.PageMessageState
@@ -69,16 +85,41 @@ private val TEMPLATE_DIALOG_BUTTON_SPACING = 12.dp
 @Composable
 fun TemplatesPage(onBack: () -> Unit = {}) {
     val templateRepo = remember { TemplateRepository() }
-    var templates by remember { mutableStateOf(templateRepo.loadTemplates()) }
+    var templates by remember { mutableStateOf<List<RedirectTemplate>>(emptyList()) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val currentUser = android.os.Process.myUid() / PER_USER_UID_RANGE
+    LaunchedEffect(templateRepo) {
+        templateOperation(context) { templateRepo.loadTemplates() }?.let { templates = it }
+    }
+    val importFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            templateOperation(context) {
+                val content = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                        ?: throw IOException("Cannot open templates")
+                }
+                templates = templateRepo.importTemplates(content)
+                Toast.makeText(context, R.string.templates_import_done, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val exportFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) scope.launch {
+            templateOperation(context) {
+                val content = templateRepo.exportTemplates(currentUser)
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri, "wt")?.bufferedWriter()?.use { it.write(content) }
+                        ?: throw IOException("Cannot write templates")
+                }
+            }
+        }
+    }
     // 路由为模板 id
     val editorStack = rememberPageStack<String>()
     val showNameDialog = remember { mutableStateOf(false) }
     var nameDialogInput by remember { mutableStateOf("") }
     var nameDialogError by remember { mutableStateOf(false) }
-
-    fun refresh(newTemplates: List<RedirectTemplate> = templateRepo.loadTemplates()) {
-        templates = newTemplates
-    }
 
     PageStackHost(
         stack = editorStack,
@@ -88,10 +129,17 @@ fun TemplatesPage(onBack: () -> Unit = {}) {
             template?.let {
                 TemplateEditorPage(
                     template = it,
-                    onTemplateChange = { updated -> refresh(templateRepo.saveTemplate(updated)) },
+                    onTemplateChange = { updated, expected ->
+                        templateOperation(context) {
+                            templates = templateRepo.saveTemplate(updated, expected)
+                            templates.first { it.id == templateId }
+                        }
+                    },
                     onDelete = {
-                        refresh(templateRepo.deleteTemplate(templateId))
-                        onEditorBack()
+                        templateOperation(context) {
+                            templates = templateRepo.deleteTemplate(templateId)
+                            onEditorBack()
+                        }
                     },
                     onBack = onEditorBack,
                 )
@@ -107,6 +155,8 @@ fun TemplatesPage(onBack: () -> Unit = {}) {
                 showNameDialog.value = true
             },
             onOpen = { template -> editorStack.push(template.id) },
+            onImport = { importFile.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
+            onExport = { exportFile.launch("templates.json") },
         )
     }
 
@@ -145,10 +195,13 @@ fun TemplatesPage(onBack: () -> Unit = {}) {
                     nameDialogError = true
                     return@TemplateDialogButtonRow false
                 }
-                val template = RedirectTemplate(name = name).normalized()
-                val saved = templateRepo.saveTemplate(template)
-                refresh(saved)
-                editorStack.push(template.id)
+                scope.launch {
+                    val template = RedirectTemplate(name = name, portableUserId = currentUser)
+                    templateOperation(context) {
+                        templates = templateRepo.saveTemplate(template)
+                        editorStack.push(template.id)
+                    }
+                }
                 true
             },
         )
@@ -161,6 +214,8 @@ private fun TemplateListContent(
     onBack: () -> Unit,
     onAdd: () -> Unit,
     onOpen: (RedirectTemplate) -> Unit,
+    onImport: () -> Unit,
+    onExport: () -> Unit,
 ) {
     val scrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
     SrxScaffold(
@@ -172,6 +227,12 @@ private fun TemplateListContent(
                     SrxBackButton(onClick = onBack, modifier = Modifier.testTag("templates_back_button"))
                 },
                 actions = {
+                    IconButton(onClick = onImport) {
+                        Icon(AppIcons.FolderOpen, contentDescription = stringResource(R.string.templates_import_json))
+                    }
+                    IconButton(onClick = onExport) {
+                        Icon(AppIcons.Export, contentDescription = stringResource(R.string.templates_export_json))
+                    }
                     IconButton(
                         onClick = onAdd,
                         modifier = Modifier.testTag("templates_add_button"),
@@ -225,11 +286,16 @@ private fun TemplateListContent(
 @Composable
 private fun TemplateEditorPage(
     template: RedirectTemplate,
-    onTemplateChange: (RedirectTemplate) -> Unit,
-    onDelete: () -> Unit,
+    onTemplateChange: suspend (RedirectTemplate, RedirectTemplate) -> RedirectTemplate?,
+    onDelete: suspend () -> Unit,
     onBack: () -> Unit,
 ) {
     var currentTemplate by remember(template.id) { mutableStateOf(template.normalized()) }
+    val currentUser = android.os.Process.myUid() / PER_USER_UID_RANGE
+    val userIds = currentTemplate.userIds
+    var userId by remember(template.id) { mutableIntStateOf(currentUser.takeIf { it in userIds } ?: userIds.firstOrNull() ?: currentUser) }
+    val profile = requireNotNull(currentTemplate.profileFor(userId))
+    val rules = AppRedirectConfig.fromUserJson("", profile)
     val showRenameDialog = remember { mutableStateOf(false) }
     val showTemplateDeleteDialog = remember { mutableStateOf(false) }
     var renameInput by remember { mutableStateOf(currentTemplate.name) }
@@ -240,6 +306,7 @@ private fun TemplateEditorPage(
     val browseStack = rememberPageStack<TemplateBrowseTarget>()
 
     val showMappingDialog = remember { mutableStateOf(false) }
+    var mappingIndex by remember { mutableStateOf<Int?>(null) }
     var dialogMappingRequestPathInput by remember { mutableStateOf("") }
     var dialogMappingFinalPathInput by remember { mutableStateOf("") }
     var mappingDialogErrorResId by remember { mutableStateOf<Int?>(null) }
@@ -247,34 +314,70 @@ private fun TemplateEditorPage(
     val showDeleteDialog = remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<TemplateDeleteTarget?>(null) }
 
-    fun updateTemplate(updated: RedirectTemplate) {
-        currentTemplate = updated.normalized()
-        onTemplateChange(currentTemplate)
+    val scope = rememberCoroutineScope()
+    var isSaving by remember { mutableStateOf(false) }
+
+    fun updateTemplate(updated: RedirectTemplate): Boolean {
+        if (isSaving) return false
+        isSaving = true
+        scope.launch {
+            try {
+                onTemplateChange(updated.normalized(), currentTemplate)?.let { currentTemplate = it }
+            } finally {
+                isSaving = false
+            }
+        }
+        return true
+    }
+
+    fun updateRules(updated: AppRedirectConfig): Boolean {
+        val next = profile.deepCopy()
+        if (updated.pathMappings != rules.pathMappings && !AppRedirectConfig.writeMappings(next, updated.pathMappings)) {
+            Toast.makeText(context, R.string.templates_rules_unsupported, Toast.LENGTH_SHORT).show()
+            return false
+        }
+        val before = rules.toUserJson()
+        val after = updated.toUserJson()
+        for (field in listOf("allowed_real_paths", "sandboxed_paths", "read_only_paths", "mapping_mode_only", "enabled")) {
+            if (before.get(field) == after.get(field)) continue
+            if (field in RedirectTemplate.pathKeys && TemplateRepository.readPaths(profile, field) == null) {
+                Toast.makeText(context, R.string.templates_rules_unsupported, Toast.LENGTH_SHORT).show()
+                return false
+            }
+            val value = after.get(field)
+            if (value != null) next.add(field, value)
+            else if (field == "mapping_mode_only") next.addProperty(field, false)
+            else next.add(field, JsonArray())
+        }
+        return updateTemplate(currentTemplate.withProfile(userId, next))
     }
 
     val scrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
 
-    // 模板不属于某个用户，浏览当前用户的存储目录
     PageStackHost(
         stack = browseStack,
-        page = { _, onBrowserBack ->
+        page = { target, onBrowserBack ->
             PathBrowserPage(
                 browserRepository = pathBrowserRepo,
-                userId = android.os.Process.myUid() / PER_USER_UID_RANGE,
+                userId = userId,
                 multiSelect = true,
                 allowExclude = true,
                 onBack = onBrowserBack,
                 onPathSelect = {},
                 onPathsSelect = { paths ->
                     val validPaths = paths.mapNotNull { raw ->
-                        val validation = RedirectConfig.validateRealPathRule(raw)
-                        if (validation is PathValidationResult.Valid) validation.normalized else null
+                        if (target == TemplateBrowseTarget.Path) {
+                            (RedirectConfig.validateRealPathRule(raw) as? PathValidationResult.Valid)?.normalized
+                        } else RedirectConfig.normalizePolicyPath(raw)
                     }
                     if (validPaths.isEmpty()) {
                         Toast.makeText(context, R.string.rule_config_browser_invalid_path, Toast.LENGTH_SHORT).show()
                     } else {
-                        val allowedPaths = currentTemplate.allowedRealPaths + validPaths
-                        updateTemplate(currentTemplate.copy(allowedRealPaths = allowedPaths))
+                        updateRules(when (target) {
+                            TemplateBrowseTarget.Path -> rules.copy(allowedRealPaths = (rules.allowedRealPaths + validPaths).distinct())
+                            TemplateBrowseTarget.Sandbox -> rules.copy(sandboxedPaths = (rules.sandboxedPaths + validPaths).distinct())
+                            TemplateBrowseTarget.ReadOnly -> rules.copy(readOnlyPaths = (rules.readOnlyPaths + validPaths).distinct())
+                        })
                         if (validPaths.size < paths.size) {
                             Toast.makeText(context, R.string.rule_config_paths_partially_invalid, Toast.LENGTH_SHORT).show()
                         }
@@ -326,21 +429,53 @@ private fun TemplateEditorPage(
                     bottom = padding.calculateBottomPadding(),
                 ),
             ) {
+                if (userIds.isNotEmpty()) item {
+                    Card(Modifier.fillMaxWidth()) {
+                        OverlayDropdownPreference(
+                            title = stringResource(R.string.templates_profile_user),
+                            items = userIds.map { it.toString() },
+                            selectedIndex = userIds.indexOf(userId),
+                            onSelectedIndexChange = { userId = userIds[it] },
+                        )
+                    }
+                }
+                item {
+                    Card(Modifier.fillMaxWidth()) {
+                        OverlayDropdownPreference(
+                            title = stringResource(R.string.rule_work_mode),
+                            items = listOf(stringResource(R.string.rule_mode_whitelist), stringResource(R.string.rule_mode_blacklist)),
+                            selectedIndex = if (rules.isMappingModeOnly) 1 else 0,
+                            onSelectedIndexChange = { updateRules(rules.copy(isMappingModeOnly = it == 1)) },
+                        )
+                    }
+                }
+                item {
+                    key(userId) {
+                        RuleSectionTitle(stringResource(R.string.rule_sandboxed_paths))
+                        RulePolicyPathsCard(rules.sandboxedPaths, { updateRules(rules.copy(sandboxedPaths = it)) }) {
+                            browseStack.push(TemplateBrowseTarget.Sandbox)
+                        }
+                        RuleSectionTitle(stringResource(R.string.rule_read_only_paths))
+                        RulePolicyPathsCard(rules.readOnlyPaths, { updateRules(rules.copy(readOnlyPaths = it)) }) {
+                            browseStack.push(TemplateBrowseTarget.ReadOnly)
+                        }
+                    }
+                }
                 item {
                     RuleSectionTitle(
                         title = stringResource(
                             R.string.rule_config_section_count,
                             stringResource(R.string.rule_config_allowed_paths),
-                            currentTemplate.allowedRealPaths.size,
+                            rules.allowedRealPaths.size,
                         ),
                     )
                 }
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
-                        if (currentTemplate.allowedRealPaths.isEmpty()) {
+                        if (rules.allowedRealPaths.isEmpty()) {
                             RuleEmptyRow(stringResource(R.string.rule_config_no_paths))
                         }
-                        currentTemplate.allowedRealPaths.forEachIndexed { index, path ->
+                        rules.allowedRealPaths.forEachIndexed { index, path ->
                             AllowedPathRow(
                                 path = path,
                                 onDelete = {
@@ -366,16 +501,16 @@ private fun TemplateEditorPage(
                         title = stringResource(
                             R.string.rule_config_section_count,
                             stringResource(R.string.rule_config_path_mappings),
-                            currentTemplate.pathMappings.size,
+                            rules.pathMappings.size,
                         ),
                     )
                 }
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
-                        if (currentTemplate.pathMappings.isEmpty()) {
+                        if (rules.pathMappings.isEmpty()) {
                             RuleEmptyRow(stringResource(R.string.rule_config_no_mappings))
                         }
-                        currentTemplate.pathMappings.forEachIndexed { index, mapping ->
+                        rules.pathMappings.forEachIndexed { index, mapping ->
                             PathMappingRow(
                                 requestPath = mapping.requestPath,
                                 finalPath = mapping.finalPath,
@@ -384,6 +519,13 @@ private fun TemplateEditorPage(
                                     showDeleteDialog.value = true
                                 },
                                 modifier = Modifier.testTag("template_mapping_item_$index"),
+                                onEdit = {
+                                    mappingIndex = index
+                                    dialogMappingRequestPathInput = mapping.requestPath
+                                    dialogMappingFinalPathInput = mapping.finalPath
+                                    mappingDialogErrorResId = null
+                                    showMappingDialog.value = true
+                                },
                             )
                         }
                         CardActionRow {
@@ -391,6 +533,7 @@ private fun TemplateEditorPage(
                                 icon = AppIcons.Add,
                                 text = stringResource(R.string.rule_config_add_mapping),
                                 onClick = {
+                                    mappingIndex = null
                                     dialogMappingRequestPathInput = ""
                                     dialogMappingFinalPathInput = ""
                                     mappingDialogErrorResId = null
@@ -443,7 +586,6 @@ private fun TemplateEditorPage(
                     return@TemplateDialogButtonRow false
                 }
                 updateTemplate(currentTemplate.copy(name = name))
-                true
             },
         )
     }
@@ -490,24 +632,16 @@ private fun TemplateEditorPage(
             confirmTag = "template_mapping_confirm",
             cancelTag = "template_mapping_cancel",
             onConfirm = {
-                val requestValidation = RedirectConfig.validateMappingPath(dialogMappingRequestPathInput)
-                if (requestValidation !is PathValidationResult.Valid) {
-                    mappingDialogErrorResId = resolvePathValidationErrorResId(requestValidation)
-                    return@TemplateDialogButtonRow false
+                when (val edit = editMapping(
+                    rules.pathMappings, mappingIndex, dialogMappingRequestPathInput, dialogMappingFinalPathInput,
+                    packageName = "", userId = userId, supportsBranchMappings = true, isSharedUid = false,
+                )) {
+                    is MappingEdit.Rejected -> {
+                        mappingDialogErrorResId = edit.problem.messageId()
+                        false
+                    }
+                    is MappingEdit.Accepted -> updateRules(rules.copy(pathMappings = edit.mappings))
                 }
-                val finalValidation = RedirectConfig.validateMappingPath(dialogMappingFinalPathInput)
-                if (finalValidation !is PathValidationResult.Valid) {
-                    mappingDialogErrorResId = resolvePathValidationErrorResId(finalValidation)
-                    return@TemplateDialogButtonRow false
-                }
-                if (requestValidation.normalized == finalValidation.normalized) {
-                    mappingDialogErrorResId = R.string.rule_config_error_same_paths
-                    return@TemplateDialogButtonRow false
-                }
-
-                val mapping = StoragePathMapping(requestValidation.normalized, finalValidation.normalized)
-                updateTemplate(currentTemplate.copy(pathMappings = currentTemplate.pathMappings + mapping))
-                true
             },
         )
     }
@@ -530,17 +664,17 @@ private fun TemplateEditorPage(
                 val target = deleteTarget ?: return@TemplateDialogButtonRow true
                 when (target) {
                     is TemplateDeleteTarget.Path -> {
-                        val paths = currentTemplate.allowedRealPaths.toMutableList()
+                        val paths = rules.allowedRealPaths.toMutableList()
                         if (target.index in paths.indices) {
                             paths.removeAt(target.index)
-                            updateTemplate(currentTemplate.copy(allowedRealPaths = paths))
+                            if (!updateRules(rules.copy(allowedRealPaths = paths))) return@TemplateDialogButtonRow false
                         }
                     }
                     is TemplateDeleteTarget.Mapping -> {
-                        val mappings = currentTemplate.pathMappings.toMutableList()
+                        val mappings = rules.pathMappings.toMutableList()
                         if (target.index in mappings.indices) {
                             mappings.removeAt(target.index)
-                            updateTemplate(currentTemplate.copy(pathMappings = mappings))
+                            if (!updateRules(rules.copy(pathMappings = mappings))) return@TemplateDialogButtonRow false
                         }
                     }
                 }
@@ -561,7 +695,15 @@ private fun TemplateEditorPage(
             confirmTag = "template_delete_confirm",
             cancelTag = "template_delete_cancel",
             onConfirm = {
-                onDelete()
+                if (isSaving) return@TemplateDialogButtonRow false
+                isSaving = true
+                scope.launch {
+                    try {
+                        onDelete()
+                    } finally {
+                        isSaving = false
+                    }
+                }
                 true
             },
         )
@@ -590,7 +732,8 @@ private fun TemplateCard(template: RedirectTemplate, onClick: () -> Unit) {
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${stringResource(R.string.rule_config_allowed_paths)} ${template.allowedRealPaths.size} · ${stringResource(R.string.rule_config_path_mappings)} ${template.pathMappings.size}",
+                    text = if (template.userIds.isEmpty()) stringResource(R.string.templates_profile_portable)
+                    else stringResource(R.string.templates_profile_users, template.userIds.joinToString()),
                     modifier = Modifier.padding(top = 2.dp),
                     style = MiuixTheme.textStyles.body2,
                     color = summaryColor,
@@ -649,5 +792,23 @@ private sealed class TemplateDeleteTarget {
 private const val PER_USER_UID_RANGE = 100000
 
 private enum class TemplateBrowseTarget {
-    Path,
+    Path, Sandbox, ReadOnly,
+}
+
+internal fun TemplateApplyStatus.messageId(): Int = when (this) {
+    TemplateApplyStatus.Saved -> R.string.apps_template_apply_success
+    TemplateApplyStatus.MissingUser -> R.string.templates_missing_user
+    TemplateApplyStatus.UnsupportedRules -> R.string.templates_rules_unsupported
+    TemplateApplyStatus.WriteFailed -> R.string.templates_write_failed
+}
+
+internal suspend fun <T> templateOperation(context: android.content.Context, action: suspend () -> T): T? {
+    try {
+        return action()
+    } catch (_: IOException) {
+        Toast.makeText(context, R.string.templates_exchange_failed, Toast.LENGTH_SHORT).show()
+    } catch (_: JsonParseException) {
+        Toast.makeText(context, R.string.templates_exchange_failed, Toast.LENGTH_SHORT).show()
+    }
+    return null
 }

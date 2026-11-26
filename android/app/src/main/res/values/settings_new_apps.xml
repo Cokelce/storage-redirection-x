@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_new_apps_template">New app configuration template</string>
+    <string name="settings_new_apps_default_rule">Only enable redirection (no additional rules)</string>
+    <string name="settings_new_apps_using_template">Using template: %1$s</string>
+    <string name="settings_new_apps_missing_template">Template not found (%1$s). Choose another template or the default rule to resume auto-redirection.</string>
+    <string name="settings_new_apps_current_rule">Currently selected</string>
+    <string name="settings_new_apps_save_failed">Could not save new app redirection settings.</string>
+    <string name="settings_new_apps_templates_unavailable">Could not load templates. The default rule is still available.</string>
+</resources>

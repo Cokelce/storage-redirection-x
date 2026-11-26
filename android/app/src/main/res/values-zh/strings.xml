@@ -122,7 +122,6 @@
     <string name="apps_template_shared_uid_confirm_title">同步共享 UID 应用？</string>
     <string name="apps_template_shared_uid_confirm_summary">此应用与以下应用共享 UID，模板将同步应用到它们；取消则不应用模板：</string>
     <string name="apps_template_apply_success">模板已应用</string>
-    <string name="apps_template_save_failed_empty">当前应用没有可保存的规则</string>
     <plurals name="apps_selected_count">
         <item quantity="other">已选择 %1$d 个</item>
     </plurals>
@@ -178,7 +177,6 @@
     <string name="rule_config_mapping_legacy_conflict">当前映射会间接连接到超出支持范围的已有规则，未保存。</string>
     <string name="rule_config_mapping_backend">当前映射需要 SRX-R 后端支持。</string>
     <string name="rule_config_mapping_shared_conflict">同步这些映射会覆盖或复制共享 UID 应用的规则，未保存。</string>
-    <string name="rule_config_mapping_template_unsupported">这些映射无法无损保存为通用模板。</string>
     <string name="rule_config_no_paths">未配置允许路径</string>
     <string name="rule_config_no_mappings">未配置映射</string>
     <string name="rule_config_restart_hint">修改后将自动停止目标应用以使配置生效</string>

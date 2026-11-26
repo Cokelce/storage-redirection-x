@@ -2247,61 +2247,98 @@ const Api = {
     return true;
   },
 
-  /** 使用已验证的备份快照原子替换 global.json 和 apps/*.json。 */
+  // 备份读磁盘原始配置，不经过供界面使用的默认值、缓存或字段归一化。
+  async readBackupSnapshot(parseJson, maxBytes) {
+    const sections = {
+      "global.json": "global",
+      "templates.json": "templates",
+      "file_monitor_filters.json": "monitor_filters",
+    };
+    const out = await this.exec(
+      "cd " + shellQuote(CONFIG_DIR) + " || exit 1; remaining=" + maxBytes + "; " +
+      'for file in .backup-extra.json global.json templates.json file_monitor_filters.json apps/*.json; do ' +
+      '[ -e "$file" ] || continue; [ -f "$file" ] && [ ! -L "$file" ] || exit 1; ' +
+      'case "$file" in *[!a-zA-Z0-9_./-]*) exit 1;; esac; ' +
+      'size=$(wc -c < "$file") || exit 1; [ "$size" -le "$remaining" ] || exit 1; ' +
+      'remaining=$((remaining-size)); encoded=$(base64 < "$file") || exit 1; ' +
+      'printf "%s\\t" "$file"; printf "%s" "$encoded" | tr -d "\\r\\n"; printf "\\n"; done; printf "BACKUP_OK\\n"',
+    );
+    const data = Object.create(null);
+    data.apps = Object.create(null);
+    const lines = out.trimEnd().split("\n");
+    if (lines.pop() !== "BACKUP_OK") throw new Error("读取本地备份配置失败");
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    let remaining = maxBytes;
+    for (const line of lines) {
+      const [file, encoded] = line.split("\t");
+      const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+      remaining -= bytes.length;
+      if (remaining < 0) throw new Error("本地备份配置过大");
+      const parsed = parseJson(decoder.decode(bytes));
+      if (file === ".backup-extra.json") {
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("备份附加区段缓存非法");
+        for (const [key, value] of Object.entries(parsed)) {
+          if (key === "apps" || Object.values(sections).includes(key)) throw new Error("备份附加区段缓存冲突");
+          data[key] = value;
+        }
+      } else if (Object.hasOwn(sections, file)) {
+        if (file === "templates.json" && !Array.isArray(parsed?.templates)) throw new Error("本地模板文件非法");
+        data[sections[file]] = file === "templates.json" ? parsed.templates : parsed;
+      } else {
+        const match = /^apps\/([a-zA-Z0-9_.-]+)\.json$/.exec(file);
+        if (!match || Object.hasOwn(data.apps, match[1])) throw new Error("本地备份包名非法或重复");
+        data.apps[match[1]] = parsed;
+      }
+    }
+    return data;
+  },
+
+  // 只接收已完整校验的快照；旧备份未携带的已知区段不覆盖。
   async restoreConfigSnapshot(snapshot) {
-    const apps = snapshot?.apps || {};
-    const globalConfig = snapshot?.global || DEFAULT_GLOBAL_CONFIG;
-    const templates = Array.isArray(snapshot?.templates) ? snapshot.templates : [];
-    const monitorFilters = snapshot?.monitor_filters
-      ? normalizeMonitorFilters(snapshot.monitor_filters)
-      : JSON.parse(JSON.stringify(DEFAULT_FILE_MONITOR_FILTERS));
+    const sections = {
+      global: "global.json",
+      templates: "templates.json",
+      monitor_filters: "file_monitor_filters.json",
+    };
+    const extra = Object.fromEntries(Object.entries(snapshot).filter(([key]) => key !== "apps" && !Object.hasOwn(sections, key)));
     const token = Date.now() + "_" + Math.floor(Math.random() * 100000);
     const stage = "/data/local/tmp/srx_restore_stage_" + token;
     const rollback = "/data/local/tmp/srx_restore_rollback_" + token;
+    const json = (value) => JSON.stringify(value) + "\n";
     try {
-      const files = {
-        "global.json": JSON.stringify(globalConfig, null, 2) + "\n",
-        "templates.json": JSON.stringify({ templates }, null, 2) + "\n",
-        "file_monitor_filters.json": JSON.stringify(monitorFilters, null, 2) + "\n",
-      };
-      Object.entries(apps)
-        .filter(([packageName]) => isSafePackageName(packageName))
-        .sort(([left], [right]) => left.localeCompare(right))
-        .forEach(([packageName, config]) => {
-          files["apps/" + packageName + ".json"] = JSON.stringify(config, null, 2) + "\n";
-        });
-      if (!(await this.writeStagedFiles(stage, files))) {
-        throw new Error("write restore stage failed");
+      const files = { ".backup-extra.json": json(extra) };
+      for (const [key, name] of Object.entries(sections)) {
+        if (Object.hasOwn(snapshot, key)) files[name] = json(key === "templates" ? { templates: snapshot.templates } : snapshot[key]);
       }
+      const targets = ["apps", ...Object.keys(files)].join(" ");
+      for (const [packageName, config] of Object.entries(snapshot.apps)) {
+        if (!isSafePackageName(packageName) || [".", "..", "__proto__"].includes(packageName)) throw new Error("非法包名");
+        files["apps/" + packageName + ".json"] = json(config);
+      }
+      if (!(await this.writeStagedFiles(stage, files))) throw new Error("write restore stage failed");
       await this.exec(
-        "config=" +
-          shellQuote(CONFIG_DIR) +
-          "; stage=" +
-          shellQuote(stage) +
-          "; rollback=" +
-          shellQuote(rollback) +
-          "; " +
-          'restore_prev() { rm -rf "$config/apps"; if [ -d "$rollback/apps" ]; then mv "$rollback/apps" "$config/apps"; else mkdir -p "$config/apps"; fi; rm -f "$config/global.json" "$config/templates.json" "$config/file_monitor_filters.json"; if [ -f "$rollback/global.json" ]; then mv "$rollback/global.json" "$config/global.json"; fi; if [ -f "$rollback/templates.json" ]; then mv "$rollback/templates.json" "$config/templates.json"; fi; if [ -f "$rollback/file_monitor_filters.json" ]; then mv "$rollback/file_monitor_filters.json" "$config/file_monitor_filters.json"; fi; }; ' +
-          'fail_restore() { rc=$?; restore_prev; rm -rf "$stage" "$rollback"; exit $rc; }; ' +
-          'mkdir -p "$config" "$rollback" || exit 1; ' +
-          'if [ -d "$config/apps" ]; then mv "$config/apps" "$rollback/apps" || fail_restore; fi; ' +
-          'if [ -f "$config/global.json" ]; then mv "$config/global.json" "$rollback/global.json" || fail_restore; fi; ' +
-          'if [ -f "$config/templates.json" ]; then mv "$config/templates.json" "$rollback/templates.json" || fail_restore; fi; ' +
-          'if [ -f "$config/file_monitor_filters.json" ]; then mv "$config/file_monitor_filters.json" "$rollback/file_monitor_filters.json" || fail_restore; fi; ' +
-          'mv "$stage/apps" "$config/apps" || fail_restore; mv "$stage/global.json" "$config/global.json" || fail_restore; mv "$stage/templates.json" "$config/templates.json" || fail_restore; mv "$stage/file_monitor_filters.json" "$config/file_monitor_filters.json" || fail_restore; ' +
-          'chmod 755 "$config" "$config/apps" || fail_restore; chmod 644 "$config/global.json" "$config/templates.json" "$config/file_monitor_filters.json" || fail_restore; chmod 644 "$config/apps"/*.json 2>/dev/null || true; ' +
-          'touch "$config/apps" "$config/global.json" "$config/templates.json" "$config/file_monitor_filters.json" || fail_restore; rm -rf "$rollback" "$stage"',
+        "config=" + shellQuote(CONFIG_DIR) + "; stage=" + shellQuote(stage) + "; rollback=" + shellQuote(rollback) +
+        "; targets=" + shellQuote(targets) + "; published=; " +
+        'fail_restore() { for name in $published; do rm -rf "$config/$name"; done; ' +
+        'for name in $targets; do if [ -e "$rollback/$name" ]; then mv "$rollback/$name" "$config/$name" || exit 1; fi; done; ' +
+        'rm -rf "$rollback"; exit 1; }; ' +
+        'mkdir -p "$config" "$stage/apps" || exit 1; mkdir "$rollback" || exit 1; ' +
+        'for name in $targets; do if [ -e "$config/$name" ]; then mv "$config/$name" "$rollback/$name" || fail_restore; fi; done; ' +
+        'for name in $targets; do mv "$stage/$name" "$config/$name" || fail_restore; published="$published $name"; done; ' +
+        'chmod 755 "$config/apps" || fail_restore; chmod 600 "$config/.backup-extra.json" || fail_restore; ' +
+        'for name in $targets; do touch "$config/$name" || fail_restore; done; rm -rf "$rollback" "$stage"',
       );
-      this._globalConfigCache = Object.assign({}, globalConfig);
-      this._templatesCache = JSON.parse(JSON.stringify(templates));
-      this._monitorFiltersCache = JSON.parse(JSON.stringify(monitorFilters));
+      this.invalidateGlobalConfigCache();
+      this.invalidateTemplatesCache();
+      this.invalidateMonitorFiltersCache();
       this.invalidateConfiguredAppsCache();
       await this.touchConfig();
       await this.ensureLogCollectors();
       return true;
     } catch (e) {
       try {
-        await this.exec(managedTempCleanupCommand(stage, rollback));
+        // 回滚本身失败时保留 rollback 中的原文件，避免清理唯一副本。
+        await this.exec(managedTempCleanupCommand(stage));
       } catch {}
       console.error("[api] restoreConfigSnapshot failed:", e);
       return false;

@@ -1,0 +1,13 @@
+<resources>
+    <string name="templates_import_json">Import templates.json (replace matching IDs)</string>
+    <string name="templates_export_json">Export templates.json</string>
+    <string name="templates_import_done">Templates imported</string>
+    <string name="templates_exchange_failed">Could not read or write the templates file</string>
+    <string name="templates_profile_user">Template user profile</string>
+    <string name="templates_profile_users">Users: %1$s</string>
+    <string name="templates_profile_portable">Any selected user</string>
+    <string name="templates_missing_user">This template has no rules for the selected Android user</string>
+    <string name="templates_rules_unsupported">Some template rules are incompatible with the target, its existing rules, or the current backend. No changes applied.</string>
+    <string name="templates_write_failed">Template write failed; some apps may already have been updated</string>
+    <string name="templates_snapshot_missing">Could not read the saved rules for this user</string>
+</resources>

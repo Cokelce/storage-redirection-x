@@ -4,10 +4,14 @@ import android.content.ContentResolver
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.gson.JsonParseException
+import com.storage.redirect.x.data.model.RedirectTemplate
+import com.storage.redirect.x.data.repository.AutoRedirectSettings
 import com.storage.redirect.x.data.repository.BackupExportResult
 import com.storage.redirect.x.data.repository.BackupRestoreRepository
 import com.storage.redirect.x.data.repository.ConfigRepository
 import com.storage.redirect.x.data.repository.RestoreResult
+import com.storage.redirect.x.data.repository.TemplateRepository
 import com.storage.redirect.x.data.service.MonitorService
 import com.storage.redirect.x.data.service.RootService
 import com.storage.redirect.x.data.service.BranchDaemon
@@ -20,6 +24,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.IOException
 
 data class SettingsUiState(
     val hasRoot: Boolean? = null,
@@ -28,12 +35,14 @@ data class SettingsUiState(
     val isFileMonitorEnabled: Boolean = true,
     val supportsTimeRetention: Boolean = false,
     val supportsAutoRedirectNewApps: Boolean = false,
-    val isAutoRedirectNewAppsEnabled: Boolean = false,
+    val autoRedirectSettings: AutoRedirectSettings = AutoRedirectSettings(),
+    val autoRedirectTemplates: List<RedirectTemplate>? = null,
     val fileMonitorRetentionSeconds: Long = 604800L,
 )
 
 sealed class SettingsUiEvent {
     data object SaveFailed : SettingsUiEvent()
+    data object AutoRedirectSaveFailed : SettingsUiEvent()
     data class BackupFinished(val result: BackupExportResult) : SettingsUiEvent()
     data class RestoreFinished(val result: RestoreResult) : SettingsUiEvent()
 }
@@ -42,6 +51,7 @@ sealed class SettingsUiEvent {
 class SettingsViewModel(
     private val backupRestoreRepo: BackupRestoreRepository = BackupRestoreRepository(),
     private val configRepo: ConfigRepository = ConfigRepository(),
+    private val templateRepo: TemplateRepository = TemplateRepository(),
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SettingsUiState())
@@ -50,8 +60,9 @@ class SettingsViewModel(
     private val _events = MutableSharedFlow<SettingsUiEvent>()
     val events: SharedFlow<SettingsUiEvent> = _events.asSharedFlow()
 
+    private val autoRedirectMutex = Mutex()
+
     init {
-        refreshRootStatus()
         viewModelScope.launch {
             ConfigRepository.monitorEnabled.filterNotNull().collect { isEnabled ->
                 _uiState.update { it.copy(isFileMonitorEnabled = isEnabled) }
@@ -77,14 +88,7 @@ class SettingsViewModel(
                         )
                     }
                 } else {
-                    val isEnabled = configRepo.readAutoRedirectNewApps()
-                    _uiState.update {
-                        it.copy(
-                            supportsTimeRetention = false,
-                            supportsAutoRedirectNewApps = true,
-                            isAutoRedirectNewAppsEnabled = isEnabled,
-                        )
-                    }
+                    refreshAutoRedirectSettings()
                 }
             } else {
                 _uiState.update { it.copy(supportsAutoRedirectNewApps = false) }
@@ -133,6 +137,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isWorking = true) }
             val result = backupRestoreRepo.restorePackageConfigsFromUri(contentResolver, inputUri)
+            if (result.isSuccess && BranchDaemon.isAvailable()) refreshAutoRedirectSettings()
             _uiState.update { it.copy(isWorking = false) }
             _events.emit(SettingsUiEvent.RestoreFinished(result))
         }
@@ -173,19 +178,74 @@ class SettingsViewModel(
         }
     }
 
-    fun setAutoRedirectNewApps(isEnabled: Boolean) {
+    private suspend fun refreshAutoRedirectSettings() = autoRedirectMutex.withLock {
+        val settings = configRepo.readAutoRedirectSettings()
+        val templates = try {
+            templateRepo.loadInstallTemplates()
+        } catch (_: JsonParseException) {
+            null
+        } catch (_: IOException) {
+            null
+        }
+        _uiState.update {
+            it.copy(
+                supportsTimeRetention = false,
+                supportsAutoRedirectNewApps = true,
+                autoRedirectSettings = settings,
+                autoRedirectTemplates = templates,
+            )
+        }
+    }
+
+    fun openAutoRedirectTemplatePicker(onReady: () -> Unit) {
         val state = _uiState.value
         if (state.hasRoot != true || state.isWorking || !state.supportsAutoRedirectNewApps) return
+        _uiState.update { it.copy(isWorking = true) }
         viewModelScope.launch {
-            _uiState.update { it.copy(isWorking = true) }
-            val isSaved = configRepo.setAutoRedirectNewApps(isEnabled)
-            _uiState.update {
-                it.copy(
-                    isWorking = false,
-                    isAutoRedirectNewAppsEnabled = if (isSaved) isEnabled else it.isAutoRedirectNewAppsEnabled,
-                )
+            try {
+                refreshAutoRedirectSettings()
+                if (_uiState.value.autoRedirectSettings.isEnabled) onReady()
+            } finally {
+                _uiState.update { it.copy(isWorking = false) }
             }
-            if (!isSaved) _events.emit(SettingsUiEvent.SaveFailed)
+        }
+    }
+
+    fun setAutoRedirectNewApps(isEnabled: Boolean) = saveAutoRedirectSettings {
+        if (configRepo.setAutoRedirectNewApps(isEnabled)) it.copy(isEnabled = isEnabled) else null
+    }
+
+    fun setAutoRedirectTemplate(templateId: String) {
+        val state = _uiState.value
+        if (!state.autoRedirectSettings.isEnabled) return
+        if (templateId.isNotEmpty() && state.autoRedirectTemplates.orEmpty().none { it.id == templateId }) return
+        saveAutoRedirectSettings {
+            val isSaved = try {
+                templateRepo.selectInstallTemplate(templateId) { configRepo.setAutoRedirectTemplate(templateId) }
+            } catch (_: IOException) {
+                false
+            } catch (_: JsonParseException) {
+                false
+            }
+            if (isSaved) it.copy(templateId = templateId) else null
+        }
+    }
+
+    private fun saveAutoRedirectSettings(save: suspend (AutoRedirectSettings) -> AutoRedirectSettings?) {
+        val state = _uiState.value
+        if (state.hasRoot != true || state.isWorking || !state.supportsAutoRedirectNewApps) return
+        _uiState.update { it.copy(isWorking = true) }
+        viewModelScope.launch {
+            val isSaved = try {
+                autoRedirectMutex.withLock {
+                    val saved = save(_uiState.value.autoRedirectSettings) ?: return@withLock false
+                    _uiState.update { it.copy(autoRedirectSettings = saved) }
+                    true
+                }
+            } finally {
+                _uiState.update { it.copy(isWorking = false) }
+            }
+            if (!isSaved) _events.emit(SettingsUiEvent.AutoRedirectSaveFailed)
         }
     }
 
