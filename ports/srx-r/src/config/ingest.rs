@@ -443,13 +443,27 @@ fn parse_user_profile(
                     user_id,
                     resolved_current
                 );
-                return;
+            } else {
+                index_by_current_path.insert(current_key, user_profile.path_mappings.len());
+                user_profile.path_mappings.push(PathMapping::new(
+                    resolved_current.clone(),
+                    resolved_target.clone(),
+                ));
             }
 
-            index_by_current_path.insert(current_key, user_profile.path_mappings.len());
-            user_profile
-                .path_mappings
-                .push(PathMapping::new(resolved_current, resolved_target));
+            if let Some(alias_current) = literal_data_data_alias(current_raw, &resolved_current) {
+                let alias_key = paths::match_key(&alias_current);
+                if let Some(&idx) = index_by_current_path.get(&alias_key) {
+                    if let Some(existing) = user_profile.path_mappings.get_mut(idx) {
+                        existing.final_path = resolved_target;
+                    }
+                } else {
+                    index_by_current_path.insert(alias_key, user_profile.path_mappings.len());
+                    user_profile
+                        .path_mappings
+                        .push(PathMapping::new(alias_current, resolved_target));
+                }
+            }
         };
 
         if let Some(map) = mappings_value.as_object() {
@@ -703,6 +717,62 @@ fn resolve_mapping_path_for_user(raw_path: &str, user_id: i32, storage_root: &st
         return String::new();
     }
     resolved
+}
+
+fn literal_data_data_alias(literal: &str, resolved: &str) -> Option<String> {
+    const DATA_DATA: &str = "/data/data";
+    let literal = paths::normalize(literal.trim());
+    if !resolved.starts_with("/data/user/0/") || literal == resolved {
+        return None;
+    }
+    let rest = literal.strip_prefix(DATA_DATA)?;
+    if !(rest.is_empty() || rest.starts_with('/'))
+        || !paths::is_absolute(&literal)
+        || paths::has_unsafe_segments(&literal)
+    {
+        return None;
+    }
+    let data_data_is_symlink = std::fs::symlink_metadata(DATA_DATA)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    (!data_data_is_symlink).then_some(literal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_data_data_alias;
+
+    #[test]
+    fn literal_data_data_alias_requires_a_normalized_boundary_path() {
+        assert_eq!(
+            literal_data_data_alias(
+                "/data/data/example.app/cache",
+                "/data/user/0/example.app/cache"
+            ),
+            Some("/data/data/example.app/cache".to_string())
+        );
+        assert_eq!(
+            literal_data_data_alias(
+                "/data/database/example.app/cache",
+                "/data/user/0/example.app/cache"
+            ),
+            None
+        );
+        assert_eq!(
+            literal_data_data_alias(
+                "/backup/data/data/example.app/cache",
+                "/data/user/0/example.app/cache"
+            ),
+            None
+        );
+        assert_eq!(
+            literal_data_data_alias(
+                "/data/data/../user/0/example.app/cache",
+                "/data/user/0/example.app/cache"
+            ),
+            None
+        );
+    }
 }
 
 fn resolve_mapping_request_path_for_user(
