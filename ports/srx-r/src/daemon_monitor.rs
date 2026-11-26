@@ -236,6 +236,7 @@ struct WatchWatcher {
 /// 指向同一 inode）仍是不同节点，保证事件路径推导不串视图。
 #[derive(Clone)]
 struct WatchNode {
+    registration_id: u64,
     backend_dir: String,
     display_dir: String,
     /// 共享的 watcher 集合：同一棵子树内所有目录的 watcher 集合与根完全一致，
@@ -253,6 +254,7 @@ pub struct RegularAppMonitor {
     fd: i32,
     config_version: u64,
     watch_nodes: HashMap<i32, Vec<WatchNode>>,
+    last_watch_registration_id: u64,
     max_watches: usize,
     recent_event_ms: HashMap<String, i64>,
     recent_event_order: VecDeque<String>,
@@ -284,16 +286,17 @@ pub struct RegularAppMonitor {
     /// 公共 owner 修复扫描的记录次数，用于按心跳间隔补充摘要。
     public_owner_repair_log_count: u64,
     /// 延迟裁决中的创建/写入观察事件：等待请求 hint 落位后再决定是否抑制。
-    pending_observations: Vec<ParkedObservation>,
+    pending_observations: VecDeque<ParkedObservation>,
 }
 
 /// 延迟裁决中的观察事件快照。
 struct ParkedObservation {
     wd: i32,
+    registration_id: u64,
     display_path: String,
     backend_path: String,
     mask: u32,
-    parked_at_ms: i64,
+    deadline_ms: i64,
 }
 
 impl RegularAppMonitor {
@@ -302,6 +305,7 @@ impl RegularAppMonitor {
             fd: -1,
             config_version: 0,
             watch_nodes: HashMap::new(),
+            last_watch_registration_id: 0,
             max_watches: runtime_max_watches(),
             recent_event_ms: HashMap::new(),
             recent_event_order: VecDeque::new(),
@@ -320,7 +324,7 @@ impl RegularAppMonitor {
             last_prune_dead_ms: 0,
             public_owner_repair_log_dirs: HashMap::new(),
             public_owner_repair_log_count: 0,
-            pending_observations: Vec::new(),
+            pending_observations: VecDeque::new(),
         }
     }
 
@@ -337,9 +341,8 @@ impl RegularAppMonitor {
             .then(|| self.last_rebuild_ms.saturating_add(MISSING_ROOT_RETRY_MS));
         let observation_deadline = self
             .pending_observations
-            .iter()
-            .map(|item| item.parked_at_ms.saturating_add(OBSERVATION_PARK_WINDOW_MS))
-            .min();
+            .front()
+            .map(|item| item.deadline_ms);
         match (missing_deadline, observation_deadline) {
             (Some(missing), Some(observation)) => Some(missing.min(observation)),
             (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
@@ -758,6 +761,7 @@ impl RegularAppMonitor {
         }
         self.fd = -1;
         self.watch_nodes.clear();
+        self.pending_observations.clear();
         self.missing_watch_roots.clear();
         self.public_owner_roots.clear();
         self.missing_roots = 0;
@@ -771,6 +775,7 @@ impl RegularAppMonitor {
             return false;
         };
         let node = WatchNode {
+            registration_id: 0,
             backend_dir: start.backend_dir,
             display_dir: start.display_dir,
             watchers: intern_watchers(vec![WatchWatcher {
@@ -857,6 +862,7 @@ impl RegularAppMonitor {
             source: root.source,
         };
         let node = WatchNode {
+            registration_id: 0,
             backend_dir: start.backend_dir,
             display_dir: start.display_dir,
             watchers: intern_watchers(vec![watcher]),
@@ -956,6 +962,7 @@ impl RegularAppMonitor {
                     break;
                 }
                 let child = WatchNode {
+                    registration_id: 0,
                     backend_dir: child_backend_dir,
                     display_dir: child_display_dir,
                     watchers: node.watchers.clone(),
@@ -1021,6 +1028,7 @@ impl RegularAppMonitor {
                     continue;
                 }
                 let child = WatchNode {
+                    registration_id: 0,
                     backend_dir: paths::join(&node.backend_dir, &name),
                     display_dir: paths::join(&node.display_dir, &name),
                     watchers: node.watchers.clone(),
@@ -1098,7 +1106,10 @@ impl RegularAppMonitor {
             existing.watchers = intern_watchers(merged);
             return true;
         }
-        entries.push(node.clone());
+        self.last_watch_registration_id = self.last_watch_registration_id.wrapping_add(1);
+        let mut registered = node.clone();
+        registered.registration_id = self.last_watch_registration_id;
+        entries.push(registered);
         true
     }
 
@@ -1280,6 +1291,7 @@ impl RegularAppMonitor {
                 })
             {
                 let child = WatchNode {
+                    registration_id: 0,
                     backend_dir: backend_path.clone(),
                     display_dir: display_path.clone(),
                     watchers: std::sync::Arc::clone(&node.watchers),
@@ -1289,39 +1301,25 @@ impl RegularAppMonitor {
                 }
             }
 
-            // 请求台账已记录的写入不再发观察记录：MediaProvider 请求侧
-            // （event_role=request）与 daemon inotify 观察侧（event_role=observation）
-            // 会对同一次创建/写入各写一条记录，管理器监视列表里同一文件因此出现
-            // 两条未合并的条目。命中近期请求记录的创建与写入观察事件直接跳过；
-            // 重命名/删除/属性事件不涉及该重复形态，保持原行为。
-            //
-            // 未命中的创建/写入事件不立即发射：请求行经 hook→socket→日志线程
-            // 登记 hint，而 inotify 事件在 open 过程中就已入队，事件先于 hint 是
-            // 固有顺序（真机实测首批 CREATE 必漏）。延迟 PARK_WINDOW 再裁决，
-            // hint 落位后即被抑制；窗口只影响台账时序，不影响文件系统路径。
-            let is_create_or_modify =
-                inotify::is_created_or_moved_to(mask) || inotify::is_modify(mask);
-            let request_record_recent = is_create_or_modify && {
-                let user_id = paths::extract_user_id_from_storage_path(&display_path);
-                user_id >= 0
-                    && crate::monitor::has_recent_public_path_request(&display_path, user_id)
-            };
+            // IN_CREATE 是实际新增目录项的证据。带创建标志的打开请求不能替代它。
             let operation_name = monitor_operation_from_mask(mask);
-            if is_create_or_modify {
-                if request_record_recent {
+            if mask & libc::IN_CREATE != 0 || inotify::is_modify(mask) {
+                if has_duplicate_write_request(&display_path, mask) {
                     continue;
                 }
                 if self.pending_observations.len() < MAX_PENDING_OBSERVATIONS {
-                    self.pending_observations.push(ParkedObservation {
+                    self.pending_observations.push_back(ParkedObservation {
                         wd: event.wd,
-                        display_path: display_path.clone(),
-                        backend_path: backend_path.clone(),
+                        registration_id: node.registration_id,
+                        display_path,
+                        backend_path,
                         mask,
-                        parked_at_ms: paths::monotonic_ms(),
+                        deadline_ms: paths::monotonic_ms()
+                            .saturating_add(OBSERVATION_PARK_WINDOW_MS),
                     });
                     continue;
                 }
-                // 队列满：放弃延迟，按原行为立即发射。
+                // 队列满时立即记账，避免忙时扩大内存开销。
             }
             self.emit_observation_event(
                 &node.watchers,
@@ -1404,59 +1402,51 @@ impl RegularAppMonitor {
         }
     }
 
-    /// 发射已到延迟裁决期的观察事件：重新查询请求 hint（此时大概率已落位），
-    /// 仍未命中才真正发射。watcher 集合按 wd 现取，节点在窗口内被重建/剪除
-    /// 时事件直接丢弃（重建自带的补偿扫描会兜住归属，不值得为瞬时事件保留
-    /// 陈旧 watcher）。
+    // 只使用观察发生时登记的目录，即使 wd 在窗口内被分配给另一个目录。
     fn flush_pending_observations(&mut self) {
-        if self.pending_observations.is_empty() {
-            return;
-        }
         let now_ms = paths::monotonic_ms();
-        let pending = std::mem::take(&mut self.pending_observations);
-        for item in pending {
-            if now_ms.saturating_sub(item.parked_at_ms) < OBSERVATION_PARK_WINDOW_MS {
-                self.pending_observations.push(item);
-                continue;
-            }
-            let user_id = paths::extract_user_id_from_storage_path(&item.display_path);
-            if user_id >= 0
-                && crate::monitor::has_recent_public_path_request(&item.display_path, user_id)
-            {
-                continue;
-            }
-            let watchers = self.watch_nodes.get(&item.wd).and_then(|nodes| {
-                nodes
-                    .iter()
-                    .find(|node| node.backend_dir == item.backend_path)
-                    .map(|node| std::sync::Arc::clone(&node.watchers))
-            });
-            let Some(watchers) = watchers else {
+        while self
+            .pending_observations
+            .front()
+            .is_some_and(|item| item.deadline_ms <= now_ms)
+        {
+            let Some(item) = self.pending_observations.pop_front() else {
+                break;
+            };
+            let Some(watchers) = self.observation_watchers(&item) else {
                 continue;
             };
-            let operation_name = monitor_operation_from_mask(item.mask);
+            if has_duplicate_write_request(&item.display_path, item.mask) {
+                continue;
+            }
             self.emit_observation_event(
                 &watchers,
                 &item.display_path,
                 &item.backend_path,
                 item.mask,
-                operation_name,
+                monitor_operation_from_mask(item.mask),
             );
         }
     }
 
-    /// 最近一次待裁决观察到期所剩毫秒；仅供旧调用者/诊断，不包含 missing-root 重试。
-    /// 新等待逻辑应使用 `next_wakeup_deadline_ms` 合并所有真实截止点。
+    fn observation_watchers(
+        &self,
+        item: &ParkedObservation,
+    ) -> Option<std::sync::Arc<Vec<WatchWatcher>>> {
+        self.watch_nodes
+            .get(&item.wd)?
+            .iter()
+            .find(|node| node.registration_id == item.registration_id)
+            .map(|node| std::sync::Arc::clone(&node.watchers))
+    }
+
+    /// 兼容旧调用者，仅计算观察队列下一次发射的等待时间。
     pub fn pending_flush_delay_ms(&self) -> Option<u64> {
         let now_ms = paths::monotonic_ms();
         self.pending_observations
             .iter()
-            .map(|item| {
-                OBSERVATION_PARK_WINDOW_MS.saturating_sub(now_ms.saturating_sub(item.parked_at_ms))
-            })
-            .filter(|remaining| *remaining > 0)
-            .min()
-            .map(|remaining| remaining as u64)
+            .find(|item| item.deadline_ms > now_ms)
+            .map(|item| item.deadline_ms.saturating_sub(now_ms) as u64)
     }
 
     fn should_skip_duplicate(
@@ -1533,6 +1523,14 @@ impl RegularAppMonitor {
             }
         }
     }
+}
+
+fn has_duplicate_write_request(display_path: &str, mask: u32) -> bool {
+    if mask & libc::IN_CREATE != 0 || !inotify::is_modify(mask) {
+        return false;
+    }
+    let user_id = paths::extract_user_id_from_storage_path(display_path);
+    user_id >= 0 && crate::monitor::has_recent_public_path_request(display_path, user_id)
 }
 
 impl Drop for RegularAppMonitor {
