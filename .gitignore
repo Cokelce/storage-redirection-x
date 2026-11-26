@@ -107,3 +107,14 @@
 !/.codex/skills/version-bump/SKILL.md
 !/.codex/skills/update-dependencies/
 !/.codex/skills/update-dependencies/SKILL.md
+
+# SRX-R test fixtures referenced directly by Rust source.
+!/ports/
+!/ports/srx-r/
+!/ports/srx-r/tests/
+!/ports/srx-r/tests/build-script/
+!/ports/srx-r/tests/build-script/*.rs
+!/ports/srx-r/tests/native-unit/
+!/ports/srx-r/tests/native-unit/*.rs
+!/ports/srx-r/tests/native-runtime/
+!/ports/srx-r/tests/native-runtime/*.rs
