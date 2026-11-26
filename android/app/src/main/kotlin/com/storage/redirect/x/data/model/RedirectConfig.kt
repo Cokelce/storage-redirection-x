@@ -67,15 +67,20 @@ data class RedirectConfig(
             pathMappings = cleanedMappings,
         )
 
-        val newConfigs = appConfigs
-            .filter { it.packageName != cleanedConfig.packageName }
-            .plus(cleanedConfig)
+        return replaceAppConfig(cleanedConfig)
+    }
 
-        val newRedirectApps = if (cleanedConfig.isEnabled) {
-            if (redirectApps.contains(cleanedConfig.packageName)) redirectApps
-            else redirectApps + cleanedConfig.packageName
+    // 仅修改独立策略字段时，不重新标准化已有白名单或映射。
+    internal fun replaceAppConfig(config: AppRedirectConfig): RedirectConfig {
+        val newConfigs = appConfigs
+            .filter { it.packageName != config.packageName }
+            .plus(config)
+
+        val newRedirectApps = if (config.isEnabled) {
+            if (redirectApps.contains(config.packageName)) redirectApps
+            else redirectApps + config.packageName
         } else {
-            redirectApps.filter { it != cleanedConfig.packageName }
+            redirectApps.filter { it != config.packageName }
         }
 
         return copy(redirectApps = newRedirectApps, appConfigs = newConfigs)
@@ -181,6 +186,16 @@ data class RedirectConfig(
                 }.joinToString("")
                 Regex(regex, RegexOption.IGNORE_CASE).matches(segment)
             }
+        }
+
+        // 独立目录策略只识别 !，不借用白名单的 ^ 或祖先剪枝。
+        fun normalizePolicyPath(raw: String): String? {
+            val value = raw.trim()
+            val excluded = value.startsWith('!')
+            val body = value.removePrefix("!").trimStart()
+            if (body.startsWith('!') || body.startsWith('^') || '\u0000' in body) return null
+            val path = normalizeRelativePath(body) ?: return null
+            return if (excluded) "!$path" else path
         }
 
         // 标准化映射路径：仅接受普通相对路径，不支持规则前缀和通配符；privateOwner 允许该应用自己的私有子目录

@@ -273,6 +273,16 @@ private fun SettingsPageMiuix(
                     enabled = canOperateRoot,
                 )
 
+                if (uiState.supportsAutoRedirectNewApps) {
+                    SwitchPreference(
+                        title = stringResource(R.string.settings_auto_redirect_new_apps),
+                        summary = stringResource(R.string.settings_auto_redirect_new_apps_desc),
+                        checked = uiState.isAutoRedirectNewAppsEnabled,
+                        enabled = canOperateRoot,
+                        onCheckedChange = settingsViewModel::setAutoRedirectNewApps,
+                    )
+                }
+
                 ArrowPreference(
                     title = stringResource(R.string.logs_title),
                     summary = stringResource(R.string.settings_logs_entry_desc),

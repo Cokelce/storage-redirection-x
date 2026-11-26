@@ -148,6 +148,13 @@
     <string name="templates_saved">Template saved</string>
 
     <!-- Rule Config -->
+    <string name="rule_work_mode">Working mode</string>
+    <string name="rule_mode_blacklist">Blacklist (local sandbox)</string>
+    <string name="rule_mode_whitelist">Whitelist</string>
+    <string name="rule_sandboxed_paths">Local sandbox directories</string>
+    <string name="rule_read_only_paths">Read-only directories</string>
+    <string name="rule_policy_no_paths">No directories configured</string>
+    <string name="rule_policy_path_hint">Relative path; prefix ! to exclude</string>
     <string name="rule_config_enable_redirect">Enable Redirect</string>
     <string name="rule_config_redirect_enabled">Redirect enabled</string>
     <string name="rule_config_redirect_disabled">Redirect disabled</string>
@@ -393,4 +400,6 @@
     <string name="cloud_rules_loading">Loading rules…</string>
     <string name="cloud_rules_enable">Enable</string>
     <string name="cloud_rules_retry">Retry</string>
+    <string name="settings_auto_redirect_new_apps">Automatically redirect newly installed apps</string>
+    <string name="settings_auto_redirect_new_apps_desc">Applies only to new non-system apps with no rule for the installing user.</string>
 </resources>

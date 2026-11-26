@@ -147,6 +147,13 @@
     <string name="templates_saved">模板已保存</string>
 
     <!-- Rule Config -->
+    <string name="rule_work_mode">工作模式</string>
+    <string name="rule_mode_blacklist">黑名单（局部沙盒）</string>
+    <string name="rule_mode_whitelist">白名单</string>
+    <string name="rule_sandboxed_paths">局部沙盒目录</string>
+    <string name="rule_read_only_paths">只读目录</string>
+    <string name="rule_policy_no_paths">未配置目录</string>
+    <string name="rule_policy_path_hint">相对路径；以 ! 开头表示排除</string>
     <string name="rule_config_enable_redirect">开启重定向</string>
     <string name="rule_config_redirect_enabled">已启用重定向</string>
     <string name="rule_config_redirect_disabled">未启用重定向</string>
@@ -382,4 +389,6 @@
     <string name="cloud_rules_loading">正在获取规则…</string>
     <string name="cloud_rules_enable">开启</string>
     <string name="cloud_rules_retry">重试</string>
+    <string name="settings_auto_redirect_new_apps">自动重定向新安装的应用</string>
+    <string name="settings_auto_redirect_new_apps_desc">仅适用于安装用户尚未配置规则的新装非系统应用。</string>
 </resources>

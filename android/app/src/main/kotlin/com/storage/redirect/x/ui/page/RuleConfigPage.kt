@@ -22,6 +22,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -40,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.storage.redirect.x.R
 import com.storage.redirect.x.ui.icon.AppIcons
+import com.storage.redirect.x.data.model.AppRedirectConfig
+import com.storage.redirect.x.data.model.DirectoryPolicyField
 import com.storage.redirect.x.data.model.PathValidationResult
 import com.storage.redirect.x.data.model.RedirectConfig
 import com.storage.redirect.x.data.model.RedirectTemplate
@@ -49,6 +52,7 @@ import com.storage.redirect.x.data.repository.PathBrowserRepository
 import com.storage.redirect.x.data.repository.SharedUidRepository
 import com.storage.redirect.x.data.repository.TemplateApplyMode
 import com.storage.redirect.x.data.repository.TemplateRepository
+import com.storage.redirect.x.data.service.BranchDaemon
 import com.storage.redirect.x.ui.component.PAGE_CONTENT_TOP_PADDING
 import com.storage.redirect.x.ui.component.PAGE_GROUP_GAP
 import com.storage.redirect.x.ui.component.PAGE_HORIZONTAL_PADDING
@@ -63,7 +67,9 @@ import com.storage.redirect.x.ui.navigation.rememberPageStack
 import com.storage.redirect.x.data.model.CloudRuleDefaults
 import com.storage.redirect.x.ui.page.cloudrules.CloudRuleCard
 import com.storage.redirect.x.ui.page.cloudrules.rememberCloudRuleState
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -102,6 +108,19 @@ fun RuleConfigPage(
     onBack: () -> Unit = {},
     onModifiedExit: () -> Unit = {},
 ) {
+    key(packageName, userId) {
+        RuleConfigContent(packageName, appName, userId, onBack, onModifiedExit)
+    }
+}
+
+@Composable
+private fun RuleConfigContent(
+    packageName: String,
+    appName: String,
+    userId: Int,
+    onBack: () -> Unit,
+    onModifiedExit: () -> Unit,
+) {
     val context = LocalContext.current
     val configRepo = remember { ConfigRepository() }
     val sharedUidRepo = remember { SharedUidRepository() }
@@ -111,11 +130,11 @@ fun RuleConfigPage(
     val scope = rememberCoroutineScope()
 
     var isLoading by remember { mutableStateOf(true) }
+    var supportsDirectoryPolicies by remember { mutableStateOf(false) }
     var config by remember { mutableStateOf(RedirectConfig()) }
     var sharedPackages by remember { mutableStateOf<List<String>>(emptyList()) }
     var hasModified by remember { mutableStateOf(false) }
-    var pendingSaveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    // 保存锁覆盖完整 I/O，旧任务取消后新写入仍须等待旧写入结束。
+    // 保存锁覆盖完整 I/O，按编辑顺序落盘。
     val saveMutex = remember { Mutex() }
 
     // 映射弹窗状态
@@ -145,12 +164,17 @@ fun RuleConfigPage(
         sharedUidRepo.load()
         sharedPackages = sharedUidRepo.getSharedPackages(packageName)
         config = configRepo.loadPackages(userId, listOf(packageName) + sharedPackages)
+        supportsDirectoryPolicies = BranchDaemon.isAvailable()
         isLoading = false
         onReady()
     }
 
     // 保存配置并同步到共享 UID 的所有包（UI 立即更新，IO 异步写入）
-    fun saveConfig(newConfig: RedirectConfig) {
+    fun saveConfig(
+        newConfig: RedirectConfig,
+        policyField: DirectoryPolicyField? = null,
+        updatePolicy: ((AppRedirectConfig) -> AppRedirectConfig)? = null,
+    ) {
         var finalConfig = newConfig
         val affectedPackages = linkedSetOf(packageName)
 
@@ -161,14 +185,25 @@ fun RuleConfigPage(
 
             for (sharedPkg in sharedPackages) {
                 affectedPackages.add(sharedPkg)
+                if (updatePolicy != null) {
+                    val peer = newConfig.getAppConfig(sharedPkg)
+                        ?: AppRedirectConfig(sharedPkg, isEnabled = false)
+                    finalConfig = finalConfig.replaceAppConfig(updatePolicy(peer))
+                    continue
+                }
                 finalConfig = if (isEnabled) {
                     finalConfig.addApp(sharedPkg)
                 } else {
                     finalConfig.removeApp(sharedPkg)
                 }
-                // 同步 allowedRealPaths 和 pathMappings
+                // 同步完整应用规则
                 if (currentAppConfig != null) {
-                    finalConfig = finalConfig.setAppConfig(sharedPkg, currentAppConfig)
+                    val peer = finalConfig.getAppConfig(sharedPkg)
+                    finalConfig = finalConfig.setAppConfig(sharedPkg, currentAppConfig.copy(
+                        isMappingModeOnly = peer?.isMappingModeOnly ?: false,
+                        sandboxedPaths = peer?.sandboxedPaths.orEmpty(),
+                        readOnlyPaths = peer?.readOnlyPaths.orEmpty(),
+                    ))
                 }
             }
         }
@@ -176,13 +211,21 @@ fun RuleConfigPage(
         config = finalConfig
         hasModified = true
 
-        // 取消上一次未完成的保存，避免快速切换时旧配置覆盖新配置
-        pendingSaveJob?.cancel()
-        pendingSaveJob = scope.launch {
-            saveMutex.withLock {
-                configRepo.saveAppConfigs(finalConfig, affectedPackages)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // 已接受的编辑离开页面后也要写完，按操作顺序保存。
+            val isSaved = withContext(NonCancellable) {
+                saveMutex.withLock { configRepo.saveAppConfigs(finalConfig, affectedPackages, policyField) }
+            }
+            if (!isSaved) {
+                Toast.makeText(context, R.string.rule_config_save_failed, Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    fun editPolicy(field: DirectoryPolicyField, update: (AppRedirectConfig) -> AppRedirectConfig) {
+        val current = config.getAppConfig(packageName)
+            ?: AppRedirectConfig(packageName, isEnabled = false)
+        saveConfig(config.replaceAppConfig(update(current)), field, update)
     }
 
     fun setRedirectEnabled(enabled: Boolean) {
@@ -211,12 +254,11 @@ fun RuleConfigPage(
         val previousHasModified = hasModified
         config = result.config
         hasModified = true
-        pendingSaveJob?.cancel()
-        pendingSaveJob = scope.launch {
-            val isSaved = saveMutex.withLock {
-                configRepo.saveAppConfigs(result.config, result.affectedPackages)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val isSaved = withContext(NonCancellable) {
+                saveMutex.withLock { configRepo.saveAppConfigs(result.config, result.affectedPackages) }
             }
-            if (!isSaved) {
+            if (!isSaved && config === result.config) {
                 config = previousConfig
                 hasModified = previousHasModified
             }
@@ -238,6 +280,7 @@ fun RuleConfigPage(
     }
 
     val appConfig = config.getAppConfig(packageName)
+    val isBlacklistMode = supportsDirectoryPolicies && appConfig?.isMappingModeOnly == true
     val allowedPaths = appConfig?.allowedRealPaths ?: emptyList()
     val pathMappings = appConfig?.pathMappings ?: emptyList()
     val isRedirected = config.redirectApps.contains(packageName)
@@ -273,44 +316,66 @@ fun RuleConfigPage(
     PageStackHost(
         stack = browseStack,
         page = { target, onBrowserBack ->
-            PathBrowserPage(
-                browserRepository = pathBrowserRepo,
-                userId = userId,
-                packageName = if (target == BrowseTarget.MappingCurrentPath) packageName else null,
-                multiSelect = target == BrowseTarget.Path,
-                allowExclude = target == BrowseTarget.Path,
-                onBack = onBrowserBack,
-                // 允许路径只走多选，单选结果只来自映射路径
-                onPathSelect = { selected ->
-                    if (target == BrowseTarget.MappingCurrentPath) {
-                        dialogMappingRequestPathInput = selected
-                    } else {
-                        dialogMappingFinalPathInput = selected
-                    }
-                    mappingDialogErrorResId = null
-                    showMappingDialog.value = true
-                    onBrowserBack()
-                },
-                onPathsSelect = { paths ->
-                    val validPaths = paths.mapNotNull { raw ->
-                        val validation = RedirectConfig.validateRealPathRule(raw)
-                        if (validation is PathValidationResult.Valid) validation.normalized else null
-                    }
-                    if (validPaths.isEmpty()) {
-                        Toast.makeText(context, R.string.rule_config_browser_invalid_path, Toast.LENGTH_SHORT).show()
-                    } else {
-                        var nextConfig = config
-                        for (path in validPaths) {
-                            nextConfig = nextConfig.addAllowedRealPath(packageName, path)
+            if (target == BrowseTarget.ReadOnlyRules) {
+                RuleReadOnlyPathsPage(
+                    paths = appConfig?.readOnlyPaths.orEmpty(),
+                    onChange = { paths -> editPolicy(DirectoryPolicyField.ReadOnly) { it.copy(readOnlyPaths = paths) } },
+                    onBrowse = { browseStack.push(BrowseTarget.ReadOnlyPaths) },
+                    onBack = onBrowserBack,
+                )
+            } else {
+                val isPolicyBrowser = target == BrowseTarget.SandboxedPaths || target == BrowseTarget.ReadOnlyPaths
+                PathBrowserPage(
+                    browserRepository = pathBrowserRepo,
+                    userId = userId,
+                    packageName = if (target == BrowseTarget.MappingCurrentPath) packageName else null,
+                    multiSelect = target == BrowseTarget.Path || isPolicyBrowser,
+                    allowExclude = target == BrowseTarget.Path,
+                    onBack = onBrowserBack,
+                    // 允许路径只走多选，单选结果只来自映射路径
+                    onPathSelect = { selected ->
+                        if (target == BrowseTarget.MappingCurrentPath) {
+                            dialogMappingRequestPathInput = selected
+                        } else {
+                            dialogMappingFinalPathInput = selected
                         }
-                        saveConfig(nextConfig)
-                        if (validPaths.size < paths.size) {
-                            Toast.makeText(context, R.string.rule_config_paths_partially_invalid, Toast.LENGTH_SHORT).show()
+                        mappingDialogErrorResId = null
+                        showMappingDialog.value = true
+                        onBrowserBack()
+                    },
+                    onPathsSelect = { paths ->
+                        val validPaths = paths.mapNotNull { raw ->
+                            if (isPolicyBrowser) RedirectConfig.normalizePolicyPath(raw)
+                            else (RedirectConfig.validateRealPathRule(raw) as? PathValidationResult.Valid)?.normalized
                         }
-                    }
-                    onBrowserBack()
-                },
-            )
+                        if (validPaths.isEmpty()) {
+                            Toast.makeText(context, R.string.rule_config_browser_invalid_path, Toast.LENGTH_SHORT).show()
+                        } else {
+                            when (target) {
+                                BrowseTarget.SandboxedPaths -> {
+                                    val paths = (appConfig?.sandboxedPaths.orEmpty() + validPaths).distinctBy { it.lowercase() }
+                                    editPolicy(DirectoryPolicyField.Sandbox) { it.copy(sandboxedPaths = paths) }
+                                }
+                                BrowseTarget.ReadOnlyPaths -> {
+                                    val paths = (appConfig?.readOnlyPaths.orEmpty() + validPaths).distinctBy { it.lowercase() }
+                                    editPolicy(DirectoryPolicyField.ReadOnly) { it.copy(readOnlyPaths = paths) }
+                                }
+                                else -> {
+                                    var nextConfig = config
+                                    for (path in validPaths) {
+                                        nextConfig = nextConfig.addAllowedRealPath(packageName, path)
+                                    }
+                                    saveConfig(nextConfig)
+                                }
+                            }
+                            if (validPaths.size < paths.size) {
+                                Toast.makeText(context, R.string.rule_config_paths_partially_invalid, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        onBrowserBack()
+                    },
+                )
+            }
         },
     ) {
         val scrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
@@ -420,39 +485,70 @@ fun RuleConfigPage(
                         )
                     }
 
-                    // 允许访问路径：添加入口固定在卡片底部
-                    item {
-                        RuleSectionTitle(
-                            title = stringResource(
-                                R.string.rule_config_section_count,
-                                stringResource(R.string.rule_config_allowed_paths),
-                                allowedPaths.size,
-                            ),
-                        )
+                    if (supportsDirectoryPolicies) {
+                        item {
+                            Spacer(Modifier.height(PAGE_ITEM_GAP))
+                            RulePolicyOptions(
+                                isBlacklistMode = isBlacklistMode,
+                                readOnlyCount = appConfig?.readOnlyPaths.orEmpty().size,
+                                onModeChange = { enabled -> editPolicy(DirectoryPolicyField.Mode) { it.copy(isMappingModeOnly = enabled) } },
+                                onReadOnly = { browseStack.push(BrowseTarget.ReadOnlyRules) },
+                            )
+                        }
                     }
-                    item {
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            if (allowedPaths.isEmpty()) {
-                                RuleEmptyRow(stringResource(R.string.rule_config_no_paths))
-                            }
-                            allowedPaths.forEachIndexed { index, path ->
-                                AllowedPathRow(
-                                    path = path,
-                                    onDelete = {
-                                        deleteTarget = DeleteTarget.Path(index)
-                                        showDeleteDialog.value = true
-                                    },
-                                )
-                            }
-                            CardActionRow {
-                                CardActionButton(
-                                    icon = AppIcons.Add,
-                                    text = stringResource(R.string.rule_config_add_path),
-                                    onClick = { browseStack.push(BrowseTarget.Path) },
-                                    modifier = Modifier.testTag("rule_config_add_path"),
-                                )
+
+                    if (isBlacklistMode) {
+                        val paths = appConfig.sandboxedPaths
+                        item {
+                            RuleSectionTitle(stringResource(
+                                R.string.rule_config_section_count,
+                                stringResource(R.string.rule_sandboxed_paths),
+                                paths.size,
+                            ))
+                        }
+                        item {
+                            RulePolicyPathsCard(
+                                paths = paths,
+                                onChange = { updated -> editPolicy(DirectoryPolicyField.Sandbox) { it.copy(sandboxedPaths = updated) } },
+                                onBrowse = { browseStack.push(BrowseTarget.SandboxedPaths) },
+                            )
+                        }
+                    } else {
+                        // 允许访问路径：添加入口固定在卡片底部
+                        item {
+                            RuleSectionTitle(
+                                title = stringResource(
+                                    R.string.rule_config_section_count,
+                                    stringResource(R.string.rule_config_allowed_paths),
+                                    allowedPaths.size,
+                                ),
+                            )
+                        }
+                        item {
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                if (allowedPaths.isEmpty()) {
+                                    RuleEmptyRow(stringResource(R.string.rule_config_no_paths))
+                                }
+                                allowedPaths.forEachIndexed { index, path ->
+                                    AllowedPathRow(
+                                        path = path,
+                                        onDelete = {
+                                            deleteTarget = DeleteTarget.Path(index)
+                                            showDeleteDialog.value = true
+                                        },
+                                    )
+                                }
+                                CardActionRow {
+                                    CardActionButton(
+                                        icon = AppIcons.Add,
+                                        text = stringResource(R.string.rule_config_add_path),
+                                        onClick = { browseStack.push(BrowseTarget.Path) },
+                                        modifier = Modifier.testTag("rule_config_add_path"),
+                                    )
+                                }
                             }
                         }
+
                     }
 
                     // 路径映射
@@ -803,13 +899,16 @@ private fun SharedUidCard(sharedPackages: List<String>) {
 
 private enum class BrowseTarget {
     Path,
+    SandboxedPaths,
+    ReadOnlyRules,
+    ReadOnlyPaths,
     MappingTargetPath,
     MappingCurrentPath,
 }
 
 // 弹窗按钮行
 @Composable
-private fun DialogButtonRow(
+internal fun DialogButtonRow(
     show: MutableState<Boolean>,
     confirmText: String = stringResource(R.string.common_ok),
     onConfirm: () -> Boolean

@@ -2,6 +2,7 @@ package com.storage.redirect.x.data.service
 
 import android.util.Base64
 import com.storage.redirect.x.BuildConfig
+import com.storage.redirect.x.data.provider.parseAppListUsers
 import com.storage.redirect.x.util.Logger
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -142,34 +143,14 @@ object RootService {
         return result.isSuccess
     }
 
-    suspend fun getSystemUsers(): List<SystemUser> {
-        val result = runCommand("ls -1 /data/system/users/ 2>/dev/null")
-        if (!result.isSuccess || result.stdout.isBlank()) {
-            Logger.warn("Get user list failed, fallback to Owner")
-            return listOf(SystemUser(0, DEFAULT_USER_NAMES[0] ?: "Owner"))
-        }
-
-        val users = result.stdout.trim().lines().mapNotNull { line ->
-            val userId = line.trim().toIntOrNull() ?: return@mapNotNull null
-            if (userId < 0) return@mapNotNull null
-
-            val nameResult = runCommand("getprop 'persist.sys.user.$userId.name'")
-            val name = if (nameResult.isSuccess && nameResult.stdout.trim().isNotEmpty()) {
-                nameResult.stdout.trim()
-            } else {
-                DEFAULT_USER_NAMES[userId] ?: "User $userId"
-            }
-            SystemUser(userId, name)
-        }.sortedBy { it.id }
-
-        return users.ifEmpty { listOf(SystemUser(0, DEFAULT_USER_NAMES[0] ?: "Owner")) }
+    suspend fun getSystemUsers(): List<SystemUser>? {
+        val result = runCommand("pm list users")
+        val users = if (result.isSuccess) {
+            parseAppListUsers(result.stdout).map { (id, name) ->
+                SystemUser(id, name.ifBlank { if (id == 0) "Owner" else "User $id" })
+            }.sortedBy { it.id }
+        } else emptyList()
+        if (users.isEmpty()) Logger.warn("Get user list failed")
+        return users.takeIf { it.isNotEmpty() }
     }
-
-    // 用户名默认值在 UI 层通过 strings.xml 覆盖显示，此处仅作 fallback
-    private val DEFAULT_USER_NAMES = mapOf(
-        0 to "Owner",
-        10 to "Work Profile",
-        11 to "Guest",
-        12 to "Accessibility",
-    )
 }

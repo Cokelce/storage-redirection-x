@@ -27,6 +27,8 @@ data class SettingsUiState(
     val isFuseFixerEnabled: Boolean = false,
     val isFileMonitorEnabled: Boolean = true,
     val supportsTimeRetention: Boolean = false,
+    val supportsAutoRedirectNewApps: Boolean = false,
+    val isAutoRedirectNewAppsEnabled: Boolean = false,
     val fileMonitorRetentionSeconds: Long = 604800L,
 )
 
@@ -67,8 +69,25 @@ class SettingsViewModel(
                 configRepo.readFileMonitorEnabled()
                 if (!BranchDaemon.isAvailable()) {
                     val retention = configRepo.readFileMonitorRetention()
-                    _uiState.update { it.copy(supportsTimeRetention = true, fileMonitorRetentionSeconds = retention) }
-                } else _uiState.update { it.copy(supportsTimeRetention = false) }
+                    _uiState.update {
+                        it.copy(
+                            supportsTimeRetention = true,
+                            supportsAutoRedirectNewApps = false,
+                            fileMonitorRetentionSeconds = retention,
+                        )
+                    }
+                } else {
+                    val isEnabled = configRepo.readAutoRedirectNewApps()
+                    _uiState.update {
+                        it.copy(
+                            supportsTimeRetention = false,
+                            supportsAutoRedirectNewApps = true,
+                            isAutoRedirectNewAppsEnabled = isEnabled,
+                        )
+                    }
+                }
+            } else {
+                _uiState.update { it.copy(supportsAutoRedirectNewApps = false) }
             }
         }
     }
@@ -150,6 +169,22 @@ class SettingsViewModel(
                 MonitorService.clear()
             }
             _uiState.update { it.copy(isWorking = false) }
+            if (!isSaved) _events.emit(SettingsUiEvent.SaveFailed)
+        }
+    }
+
+    fun setAutoRedirectNewApps(isEnabled: Boolean) {
+        val state = _uiState.value
+        if (state.hasRoot != true || state.isWorking || !state.supportsAutoRedirectNewApps) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isWorking = true) }
+            val isSaved = configRepo.setAutoRedirectNewApps(isEnabled)
+            _uiState.update {
+                it.copy(
+                    isWorking = false,
+                    isAutoRedirectNewAppsEnabled = if (isSaved) isEnabled else it.isAutoRedirectNewAppsEnabled,
+                )
+            }
             if (!isSaved) _events.emit(SettingsUiEvent.SaveFailed)
         }
     }

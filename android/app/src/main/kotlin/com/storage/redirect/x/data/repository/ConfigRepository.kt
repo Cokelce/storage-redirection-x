@@ -2,8 +2,11 @@ package com.storage.redirect.x.data.repository
 
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonObject
+import com.google.gson.JsonParseException
 import com.google.gson.JsonParser
+import com.storage.redirect.x.BuildConfig
 import com.storage.redirect.x.data.model.AppRedirectConfig
+import com.storage.redirect.x.data.model.DirectoryPolicyField
 import com.storage.redirect.x.data.model.RedirectConfig
 import com.storage.redirect.x.data.service.BranchDaemon
 import com.storage.redirect.x.data.service.MonitorService
@@ -82,7 +85,11 @@ class ConfigRepository {
     }
 
     // 仅保存受影响的应用配置，避免小改动触发整份配置重写
-    suspend fun saveAppConfigs(config: RedirectConfig, packageNames: Collection<String>): Boolean =
+    suspend fun saveAppConfigs(
+        config: RedirectConfig,
+        packageNames: Collection<String>,
+        policyField: DirectoryPolicyField? = null,
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val targetPackages = packageNames.asSequence()
                 .map { it.trim() }
@@ -103,13 +110,22 @@ class ConfigRepository {
                     Logger.debug("App config missing, skip saving: $packageName")
                     continue
                 }
-                if (!writeAppConfigFile(appConfig, config.userId)) {
+                if (!writeAppConfigFile(appConfig, config.userId, policyField)) {
                     Logger.error("Save app config failed: $packageName")
                     return@withContext false
                 }
             }
             Logger.debug("Partial app configs saved")
-            RootService.forceStopPackages(targetPackages)
+            // 不用默认用户范围，避免停止其他 Android 用户的同名应用。
+            val restartPackages = targetPackages.filter {
+                it != BuildConfig.APPLICATION_ID &&
+                    it.all { c -> c.isLetterOrDigit() || c == '.' || c == '_' }
+            }
+            if (restartPackages.isNotEmpty()) {
+                RootService.runCommand(restartPackages.joinToString("; ") {
+                    "am force-stop --user ${config.userId} '$it'"
+                })
+            }
             true
         }
 
@@ -170,6 +186,13 @@ class ConfigRepository {
             writeGlobalConfig(retentionSeconds = seconds)
         }
 
+    suspend fun readAutoRedirectNewApps(): Boolean = readGlobalConfig().isAutoRedirectNewAppsEnabled
+
+    suspend fun setAutoRedirectNewApps(isEnabled: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!BranchDaemon.isAvailable()) return@withContext false
+        writeGlobalConfig(isAutoRedirectNewAppsEnabled = isEnabled)
+    }
+
     // 读取全局配置，字段缺失时走保守默认
     private suspend fun readGlobalConfig(): GlobalConfig {
         val branch = BranchDaemon.isAvailable()
@@ -182,6 +205,7 @@ class ConfigRepository {
                 isFileMonitorEnabled = readBoolean(json, "file_monitor_enabled") ?: defaults.isFileMonitorEnabled,
                 isFuseFixerEnabled = readBoolean(json, if (branch) "fuse_fix_enabled" else "fuse_fixer_enabled")
                     ?: defaults.isFuseFixerEnabled,
+                isAutoRedirectNewAppsEnabled = readBoolean(json, AUTO_REDIRECT_NEW_APPS_KEY) ?: false,
                 fileMonitorRetentionSeconds =
                     json.get("file_monitor_retention_seconds")?.asLong?.takeIf { it >= 0 }
                         ?: 604800L,
@@ -249,6 +273,7 @@ class ConfigRepository {
         isFileMonitorEnabled: Boolean? = null,
         isFuseFixerEnabled: Boolean? = null,
         retentionSeconds: Long? = null,
+        isAutoRedirectNewAppsEnabled: Boolean? = null,
     ): Boolean {
         return globalWriteMutex.withLock {
             if (!ensureConfigDir()) {
@@ -263,6 +288,7 @@ class ConfigRepository {
                     isFuseFixerEnabled,
                     retentionSeconds,
                     branch,
+                    isAutoRedirectNewAppsEnabled,
                 )
             } catch (error: RuntimeException) {
                 Logger.error("Parse global config failed", error)
@@ -301,35 +327,22 @@ class ConfigRepository {
     }
 
     // 写入单个应用配置，保留其他用户的配置
-    private suspend fun writeAppConfigFile(config: AppRedirectConfig, userId: Int): Boolean {
-        val path = Paths.appConfigFile(config.packageName)
-
-        val mergedJson = try {
-            val existing = RootService.readFile(path)
-            if (!existing.isNullOrBlank()) {
-                JsonParser.parseString(existing).asJsonObject
-            } else {
-                JsonObject()
+    private suspend fun writeAppConfigFile(
+        config: AppRedirectConfig,
+        userId: Int,
+        policyField: DirectoryPolicyField? = null,
+    ): Boolean =
+        appConfigWriteMutex.withLock {
+            val path = Paths.appConfigFile(config.packageName)
+            val read = RootService.runCommand("if [ -e '$path' ]; then cat '$path'; else exit 44; fi")
+            val mergedJson = when (read.exitCode) {
+                0 -> parseRuleFile(read.stdout) ?: return@withLock false
+                44 -> JsonObject()
+                else -> return@withLock false
             }
-        } catch (_: Exception) {
-            return false
+            if (!mergeUserRule(mergedJson, config, userId, policyField)) return@withLock false
+            writeAppConfigJson(config.packageName, mergedJson)
         }
-
-        mergedJson.remove("package")
-        mergedJson.remove("enabled")
-        mergedJson.remove("allowed_real_paths")
-
-        val usersObj = mergedJson.getAsJsonObject("users") ?: JsonObject()
-        val userKey = userId.toString()
-        val user = usersObj.getAsJsonObject(userKey) ?: JsonObject()
-        // Replace only fields this editor owns, including removal of lists cleared in the UI.
-        listOf("enabled", "allowed_real_paths", "path_mappings").forEach(user::remove)
-        config.toUserJson().entrySet().forEach { (key, value) -> user.add(key, value) }
-        usersObj.add(userKey, user)
-        mergedJson.add("users", usersObj)
-
-        return writeAppConfigJson(config.packageName, mergedJson)
-    }
 
     private suspend fun writeAppConfigJson(packageName: String, json: JsonObject): Boolean {
         val path = Paths.appConfigFile(packageName)
@@ -373,11 +386,51 @@ class ConfigRepository {
         val isFileMonitorEnabled: Boolean = true,
         val isFuseFixerEnabled: Boolean = false,
         val fileMonitorRetentionSeconds: Long = 604800L,
+        val isAutoRedirectNewAppsEnabled: Boolean = false,
     )
 
     companion object {
+        private const val AUTO_REDIRECT_NEW_APPS_KEY = "auto_enable_redirect_for_new_apps"
         private val monitorEnabledState = MutableStateFlow<Boolean?>(null)
         val monitorEnabled = monitorEnabledState.asStateFlow()
+
+        private val appConfigWriteMutex = Mutex()
+
+        private fun parseRuleFile(content: String): JsonObject? = try {
+            JsonParser.parseString(content).takeIf { it.isJsonObject }?.asJsonObject
+        } catch (_: JsonParseException) {
+            null
+        }
+
+        internal fun mergeUserRule(
+            json: JsonObject,
+            config: AppRedirectConfig,
+            userId: Int,
+            policyField: DirectoryPolicyField? = null,
+        ): Boolean {
+            val usersValue = json.get("users")
+            if (usersValue != null && !usersValue.isJsonObject) return false
+            val users = usersValue?.asJsonObject ?: JsonObject()
+            val key = userId.toString()
+            val userValue = users.get(key)
+            if (userValue != null && !userValue.isJsonObject) return false
+            val user = userValue?.asJsonObject ?: JsonObject()
+            val previous = userValue?.let { AppRedirectConfig.fromUserJson(config.packageName, user).toUserJson() }
+            val updated = config.toUserJson()
+            // 旧编辑器不拥有独立策略字段，切换单个策略也不重写其它规则。
+            val fields = if (policyField == null) listOf("enabled", "allowed_real_paths", "path_mappings")
+            else if (userValue == null) listOf("enabled", policyField.jsonKey)
+            else listOf(policyField.jsonKey)
+            fields.forEach { field ->
+                val desired = updated.get(field)
+                if (previous?.get(field) != desired) {
+                    if (desired == null) user.remove(field) else user.add(field, desired)
+                }
+            }
+            users.add(key, user)
+            json.add("users", users)
+            return true
+        }
 
         fun publishMonitorEnabled(isEnabled: Boolean) {
             monitorEnabledState.value = isEnabled
@@ -392,6 +445,7 @@ class ConfigRepository {
             isFuseFixerEnabled: Boolean? = null,
             retentionSeconds: Long? = null,
             branch: Boolean = false,
+            isAutoRedirectNewAppsEnabled: Boolean? = null,
         ): JsonObject {
             val json = if (existing.isNullOrBlank()) JsonObject() else JsonParser.parseString(existing).asJsonObject
             if (isMonitorEnabled != null || readBoolean(json, "file_monitor_enabled") == null) {
@@ -403,6 +457,9 @@ class ConfigRepository {
             }
             if (branch) json.addProperty("storage_backend_mode", "auto")
             if (retentionSeconds != null) json.addProperty("file_monitor_retention_seconds", retentionSeconds)
+            if (isAutoRedirectNewAppsEnabled != null) {
+                json.addProperty(AUTO_REDIRECT_NEW_APPS_KEY, isAutoRedirectNewAppsEnabled)
+            }
             return json
         }
 

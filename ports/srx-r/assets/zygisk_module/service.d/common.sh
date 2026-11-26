@@ -1,5 +1,13 @@
 ensure_log_file() {
   file="$1"
+  if [ "$file" = "${PACKAGE_EVENT_LOG_FILE:-}" ]; then
+    # 包事件是配置写入的输入，不能像普通诊断日志一样允许任意进程写入。
+    if [ ! -e "$file" ]; then
+      touch "$file" && chown 1000:0 "$file" && chmod 640 "$file" || return 1
+    fi
+    [ "$(stat -c '%u:%a' "$file" 2>/dev/null)" = 1000:640 ]
+    return
+  fi
   touch "$file"
   chmod 666 "$file"
 }
@@ -54,7 +62,7 @@ rotate_log_file_if_needed() {
   backups=${backups:-2}
   if [ "$backups" -le 0 ]; then
     : > "$file"
-    chmod 666 "$file" 2>/dev/null
+    [ "$file" = "${PACKAGE_EVENT_LOG_FILE:-}" ] || chmod 666 "$file" 2>/dev/null
     rmdir "$lock_dir" 2>/dev/null
     return 0
   fi
@@ -65,13 +73,13 @@ rotate_log_file_if_needed() {
     if [ -f "$file.$i" ]; then
       next=$((i + 1))
       mv "$file.$i" "$file.$next" 2>/dev/null
-      chmod 666 "$file.$next" 2>/dev/null
+      [ "$file" = "${PACKAGE_EVENT_LOG_FILE:-}" ] || chmod 666 "$file.$next" 2>/dev/null
     fi
     i=$((i - 1))
   done
 
   mv "$file" "$file.1" 2>/dev/null
-  chmod 666 "$file.1" 2>/dev/null
+  [ "$file" = "${PACKAGE_EVENT_LOG_FILE:-}" ] || chmod 666 "$file.1" 2>/dev/null
   ensure_log_file "$file"
   rmdir "$lock_dir" 2>/dev/null
 }

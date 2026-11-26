@@ -1,6 +1,5 @@
 package com.storage.redirect.x.ui.page
 
-import android.graphics.drawable.Drawable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -28,12 +27,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
@@ -239,11 +240,18 @@ private fun AppList(
             item(key = "title") {
                 SmallTitle(text = stringResource(R.string.apps_list_count, data.filteredApps.size))
             }
-            items(data.filteredApps, key = { it.packageName }) { app ->
+            items(data.filteredApps, key = { "${it.userId}:${it.packageName}" }) { app ->
+                val catalog = data.catalog
+                var icon by remember(catalog, app.packageName) {
+                    mutableStateOf(catalog?.let { data.appListProvider.cachedIcon(it, app.packageName) })
+                }
+                LaunchedEffect(catalog, app.packageName) {
+                    if (catalog != null && icon == null) icon = data.appListProvider.loadIcon(catalog, app.packageName)
+                }
                 AppListItem(
                     appName = app.appName,
                     packageName = app.packageName,
-                    drawable = data.icons[app.packageName],
+                    icon = icon,
                     isRedirected = redirectedSet.contains(app.packageName),
                     isSystemApp = app.isSystemApp,
                     isSharedUid = app.packageName in data.sharedUidPackages,
@@ -325,7 +333,7 @@ private fun NormalTopBarMiuix(
                                     isSelected = index == data.currentUserIndex,
                                     index = index,
                                     dropdownColors = DropdownDefaults.dropdownColors(),
-                                    onSelectedIndexChange = actions.onUserSelected,
+                                    onSelectedIndexChange = { actions.onUserSelected(user.id) },
                                 )
                             }
                         }
@@ -546,7 +554,7 @@ private fun RestoreRulesDialog(dialogs: AppsPageDialogState, actions: AppsPageAc
 private fun AppListItem(
     appName: String,
     packageName: String,
-    drawable: Drawable?,
+    icon: ImageBitmap?,
     isRedirected: Boolean,
     isSystemApp: Boolean,
     isSharedUid: Boolean,
@@ -577,8 +585,8 @@ private fun AppListItem(
         ),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            AppIcon(
-                drawable = drawable,
+            AppIconBitmap(
+                bitmap = icon,
                 modifier = Modifier.size(APPS_ICON_SIZE),
                 placeholderColor = colorScheme.onSurface.copy(alpha = 0.08f),
             )

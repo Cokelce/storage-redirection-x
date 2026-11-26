@@ -19,8 +19,11 @@ mkdir -p "$LOGS_DIR"
 chmod 755 "$LOGS_DIR"
 # 每进程的 hook 凭据只服务当前开机，避免跨开机积累旧 PID 文件。
 rm -f "$LOGS_DIR"/.media_hook_install_state.[0-9]*
+# 规则写入只消费本次开机由 system_server 追加的事件。
+rm -f "$PACKAGE_EVENT_LOG_FILE" "$LOGS_DIR/.package_events.offset"
 touch "$PACKAGE_EVENT_LOG_FILE"
-chmod 666 "$PACKAGE_EVENT_LOG_FILE" 2>/dev/null
+chown 1000:0 "$PACKAGE_EVENT_LOG_FILE" && chmod 640 "$PACKAGE_EVENT_LOG_FILE"
+printf '0\n' > "$LOGS_DIR/.package_events.offset"
 touch "$RECENT_SOURCE_HINT_FILE" "$RECENT_PATH_CALLER_HINT_FILE"
 chmod 666 "$RECENT_SOURCE_HINT_FILE" "$RECENT_PATH_CALLER_HINT_FILE" 2>/dev/null
 : > "$PACKAGE_EVENT_RECEIVER_READY_FILE"

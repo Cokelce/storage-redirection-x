@@ -3,7 +3,7 @@ is_skipped_package() {
   # 排除媒体与模块自身，避免和系统代写热更新策略冲突。
   case "$package_name" in
     ""|\
-    com.storage.redirect.x|\
+    com.storage.redirect.x|com.storage.redirect.x.debug|\
     com.android.providers.media|\
     com.android.providers.media.module|\
     com.google.android.providers.media.module)
@@ -35,69 +35,11 @@ is_package_query_ready() {
 
 is_auto_enable_new_apps_enabled() {
   [ -f "$CONFIG_DIR/global.json" ] || return 1
-  grep -Eq '"auto_enable_redirect_for_new_apps"[[:space:]]*:[[:space:]]*true' "$CONFIG_DIR/global.json" 2>/dev/null
-}
-
-get_current_boot_id() {
-  [ -r /proc/sys/kernel/random/boot_id ] || return 0
-  cat /proc/sys/kernel/random/boot_id 2>/dev/null | head -n 1
+  auto_redirect_json enabled "" "$CONFIG_DIR/global.json"
 }
 
 get_uptime_seconds() {
   awk '{ print int($1) }' /proc/uptime 2>/dev/null
-}
-
-is_package_event_receiver_ready() {
-  ready_file="${PACKAGE_EVENT_RECEIVER_READY_FILE:-$LOGS_DIR/.package_event_receiver_ready}"
-  [ -s "$ready_file" ] || return 1
-
-  current_boot_id=$(get_current_boot_id)
-  [ -n "$current_boot_id" ] || return 1
-  ready_boot_id=$(awk -F'|' '
-    $1 == "srx-package-receiver-ready-v1" { print $3; exit }
-  ' "$ready_file" 2>/dev/null)
-  [ "$ready_boot_id" = "$current_boot_id" ] || return 1
-
-  ready_pid=$(awk -F'|' '
-    $1 == "srx-package-receiver-ready-v1" { print $4; exit }
-  ' "$ready_file" 2>/dev/null)
-  echo "$ready_pid" | grep -Eq '^[0-9][0-9]*$' || return 1
-  [ -d "/proc/$ready_pid" ] || return 1
-
-  ready_cmdline=$(tr '\000' ' ' < "/proc/$ready_pid/cmdline" 2>/dev/null | head -n 1)
-  case "$ready_cmdline" in
-    *system_server*) return 0 ;;
-  esac
-  return 1
-}
-
-is_device_interactive_for_package_poll() {
-  power_state=$(dumpsys power 2>/dev/null)
-  if [ -n "$power_state" ]; then
-    echo "$power_state" | grep -Eq 'mWakefulness=Awake|mInteractive=true|Display Power: state=ON' || return 1
-  fi
-
-  deep_idle_state=$(cmd deviceidle get deep 2>/dev/null | tr -d '\r' | head -n 1)
-  case "$deep_idle_state" in
-    IDLE|IDLE_PENDING|SENSING|LOCATING|IDLE_MAINTENANCE)
-      return 1
-      ;;
-  esac
-  return 0
-}
-
-is_auto_new_apps_package_poll_eligible() {
-  is_auto_enable_new_apps_enabled || return 1
-  is_package_event_receiver_ready && return 1
-
-  uptime_seconds=$(get_uptime_seconds)
-  if echo "$uptime_seconds" | grep -Eq '^[0-9][0-9]*$'; then
-    if [ "$uptime_seconds" -lt "${AUTO_NEW_APPS_PACKAGE_POLL_GRACE_SECONDS:-15}" ]; then
-      return 1
-    fi
-  fi
-
-  return 0
 }
 
 get_auto_enable_new_apps_template_id() {
@@ -110,15 +52,6 @@ get_auto_enable_new_apps_template_id() {
 list_user_ids() {
   cmd user list 2>/dev/null |
     sed -n 's/.*{\([0-9][0-9]*\):.*/\1/p' |
-    sort -u
-}
-
-list_user_installed_packages() {
-  user_id="$1"
-  [ -n "$user_id" ] || return 0
-  cmd package list packages --user "$user_id" -3 2>/dev/null |
-    sed -n 's/^package://p' |
-    grep -E '^[A-Za-z0-9_.-]+$' |
     sort -u
 }
 
@@ -173,7 +106,7 @@ is_user_package_installed() {
   is_valid_user_id "$user_id" || return 1
   is_safe_package_name "$package_name" || return 1
   cmd package list packages --user "$user_id" "$package_name" 2>/dev/null |
-    grep -qx "package:$package_name"
+    grep -Fqx "package:$package_name"
 }
 
 is_user_third_party_package_installed() {
@@ -182,111 +115,7 @@ is_user_third_party_package_installed() {
   is_valid_user_id "$user_id" || return 1
   is_safe_package_name "$package_name" || return 1
   cmd package list packages --user "$user_id" -3 "$package_name" 2>/dev/null |
-    grep -qx "package:$package_name"
-}
-
-build_auto_new_apps_baseline() {
-  output_file="$1"
-  : > "$output_file"
-  user_ids=$(list_user_ids)
-  if [ -z "$user_ids" ]; then
-    user_ids=0
-  fi
-  for user_id in $user_ids; do
-    list_user_installed_packages "$user_id" |
-      while IFS= read -r package_name; do
-        [ -n "$package_name" ] || continue
-        signature=$(get_package_install_signature "$package_name")
-        echo "$user_id|$package_name|$signature" >> "$output_file"
-      done
-  done
-  sort -u -o "$output_file" "$output_file" 2>/dev/null
-}
-
-build_auto_new_apps_package_snapshot() {
-  output_file="$1"
-  : > "$output_file"
-  user_ids=$(list_user_ids)
-  if [ -z "$user_ids" ]; then
-    user_ids=0
-  fi
-  for user_id in $user_ids; do
-    list_user_installed_packages "$user_id" |
-      while IFS= read -r package_name; do
-        [ -n "$package_name" ] || continue
-        echo "$user_id|$package_name" >> "$output_file"
-      done
-  done
-  sort -u -o "$output_file" "$output_file" 2>/dev/null
-}
-
-refresh_auto_new_apps_baseline() {
-  if ! is_package_query_ready; then
-    log -p w -t Boot "skip new app baseline refresh: package query unavailable"
-    return 1
-  fi
-
-  mkdir -p "$CONFIG_DIR"
-  tmp_file="$AUTO_NEW_APPS_BASELINE_FILE.tmp"
-  build_auto_new_apps_baseline "$tmp_file"
-  mv "$tmp_file" "$AUTO_NEW_APPS_BASELINE_FILE" || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  chmod 644 "$AUTO_NEW_APPS_BASELINE_FILE" 2>/dev/null
-  return 0
-}
-
-poll_auto_new_apps_from_package_list() {
-  is_auto_enable_new_apps_enabled || return 0
-  is_package_event_receiver_ready && return 0
-  if ! is_package_query_ready; then
-    log -p w -t Boot "skip new app package poll: package query unavailable"
-    return 0
-  fi
-
-  if [ ! -s "$AUTO_NEW_APPS_BASELINE_FILE" ]; then
-    refresh_auto_new_apps_baseline
-    return 0
-  fi
-
-  current_file="$LOGS_DIR/.auto_new_apps.current.$$"
-  changed_file="$LOGS_DIR/.auto_new_apps.poll_changed.$$"
-  : > "$changed_file"
-
-  if ! build_auto_new_apps_package_snapshot "$current_file"; then
-    rm -f "$current_file" "$changed_file"
-    return 0
-  fi
-
-  current_count=$(wc -l < "$current_file" 2>/dev/null | awk '{print $1 + 0}')
-  if [ "$current_count" -le 0 ]; then
-    log -p w -t Boot "skip new app package poll: empty package snapshot"
-    rm -f "$current_file" "$changed_file"
-    return 0
-  fi
-
-  uid_map_for_new_app_poll_refreshed=0
-  while IFS='|' read -r user_id package_name; do
-    [ -n "$user_id" ] || continue
-    [ -n "$package_name" ] || continue
-    is_valid_user_id "$user_id" || continue
-    is_safe_package_name "$package_name" || continue
-    if auto_new_apps_baseline_has_package "$user_id" "$package_name"; then
-      continue
-    fi
-
-    if [ "${uid_map_for_new_app_poll_refreshed:-0}" -eq 0 ]; then
-      refresh_uid_map force
-      uid_map_for_new_app_poll_refreshed=1
-    fi
-    log -p i -t Boot "new app detected by package poll: user=$user_id pkg=$package_name"
-    handle_auto_new_app_added_for_user "$user_id" "$package_name" "$changed_file"
-  done < "$current_file"
-
-  rm -f "$current_file"
-  log_hot_reload_packages_from_file "$changed_file" "new-app-package-poll"
-  rm -f "$changed_file"
+    grep -Fqx "package:$package_name"
 }
 
 auto_new_apps_baseline_has_entry() {
@@ -296,16 +125,6 @@ auto_new_apps_baseline_has_entry() {
   [ -f "$AUTO_NEW_APPS_BASELINE_FILE" ] || return 1
   awk -F'|' -v user_id="$user_id" -v package_name="$package_name" -v signature="$signature" '
     $1 == user_id && $2 == package_name && $3 == signature { found = 1; exit }
-    END { if (found) exit 0; exit 1 }
-  ' "$AUTO_NEW_APPS_BASELINE_FILE" 2>/dev/null
-}
-
-auto_new_apps_baseline_has_package() {
-  user_id="$1"
-  package_name="$2"
-  [ -f "$AUTO_NEW_APPS_BASELINE_FILE" ] || return 1
-  awk -F'|' -v user_id="$user_id" -v package_name="$package_name" '
-    $1 == user_id && $2 == package_name { found = 1; exit }
     END { if (found) exit 0; exit 1 }
   ' "$AUTO_NEW_APPS_BASELINE_FILE" 2>/dev/null
 }
@@ -346,15 +165,9 @@ update_auto_new_apps_baseline_entry() {
   chmod 644 "$AUTO_NEW_APPS_BASELINE_FILE" 2>/dev/null
 }
 
-extract_template_user_profile() {
-  template_id="$1"
-  user_id="$2"
-  templates_file="$CONFIG_DIR/templates.json"
-  [ -n "$template_id" ] || return 1
-  [ -n "$user_id" ] || return 1
-  [ -f "$templates_file" ] || return 1
-
-  awk -v target_id="$template_id" -v target_user="$user_id" '
+auto_redirect_json() {
+  local mode="$1" user_id="$2" input="$3" template_id="${4:-}" profile_file="${5:-}"
+  awk -v mode="$mode" -v target_id="$template_id" -v target_user="$user_id" -v profile_file="$profile_file" '
     function ch(pos) { return substr(json, pos, 1) }
     function skip_ws(pos) {
       while (pos <= len && ch(pos) ~ /[ \t\r\n]/) pos++
@@ -476,6 +289,23 @@ extract_template_user_profile() {
     END {
       len = length(json)
       root = skip_ws(1)
+      if (mode == "enabled") {
+        pos = object_value_start(root, "auto_enable_redirect_for_new_apps")
+        if (!pos || substr(json, pos, 4) != "true" || ch(skip_ws(pos + 4)) !~ /[,}]/) exit 1
+        exit 0
+      }
+      if (mode == "append") {
+        users = object_value_start(root, "users")
+        if (!users || ch(users) != "{" || object_value_start(users, target_user)) exit 1
+        close_pos = skip_block(users, "{", "}") - 1
+        if (close_pos <= users || (getline profile_text < profile_file) <= 0) exit 1
+        while ((getline next_line < profile_file) > 0) profile_text = profile_text "\n" next_line
+        close(profile_file)
+        sep = skip_ws(users + 1) == close_pos ? "" : ","
+        printf "%s%s\n    \"%s\": %s\n  %s", substr(json, 1, close_pos - 1), sep,
+            target_user, profile_text, substr(json, close_pos)
+        exit 0
+      }
       templates = object_value_start(root, "templates")
       if (!templates || ch(templates) != "[") exit 1
       item = 0
@@ -493,214 +323,55 @@ extract_template_user_profile() {
         if (!profile || ch(profile) != "{") exit 1
         profile_end = skip_value(profile)
         if (!profile_end) exit 1
-        print substr(json, profile, profile_end - profile)
+        enabled = object_value_start(profile, "enabled")
+        if (enabled) {
+          enabled_end = skip_value(enabled)
+          print substr(json, profile, enabled - profile) "true" substr(json, enabled_end, profile_end - enabled_end)
+        } else {
+          sep = skip_ws(profile + 1) == profile_end - 1 ? "" : ","
+          print "{\"enabled\":true" sep substr(json, profile + 1, profile_end - profile - 1)
+        }
         exit 0
       }
       exit 1
     }
-  ' "$templates_file"
+  ' "$input"
 }
 
-write_user_profile_app_config() {
-  package_name="$1"
+write_user_profile_app_config() (
+  config_file="$APPS_CONFIG_DIR/$1.json"
   user_id="$2"
   profile_file="$3"
-  config_file="$APPS_CONFIG_DIR/$package_name.json"
-  tmp_file="$config_file.tmp"
+  tmp_file=$(mktemp "$APPS_CONFIG_DIR/.auto-redirect.XXXXXX") || return 1
+  trap 'rm -f "$tmp_file" "$tmp_file.original"' EXIT
 
-  [ -n "$package_name" ] || return 1
-  [ -n "$user_id" ] || return 1
-  [ -s "$profile_file" ] || return 1
-  is_skipped_package "$package_name" && return 1
-
-  if [ -f "$config_file" ]; then
-    if grep -Eq "\"$user_id\"[[:space:]]*:[[:space:]]*\{" "$config_file" 2>/dev/null; then
-      return 1
-    fi
-
-    awk -v user_id="$user_id" -v profile_file="$profile_file" '
-      BEGIN {
-        profile = ""
-        while ((getline line < profile_file) > 0) {
-          profile = profile line "\n"
-        }
-        close(profile_file)
-        sub(/\n$/, "", profile)
-        if (profile == "") exit 1
-      }
-      {
-        lines[NR] = $0
-      }
-      END {
-        users_close = 0
-        for (i = NR - 1; i >= 1; i--) {
-          if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/ && lines[i + 1] ~ /^}[[:space:]]*$/) {
-            users_close = i
-            break
-          }
-        }
-        if (users_close <= 2) {
-          exit 1
-        }
-        for (i = 1; i <= NR; i++) {
-          if (i == users_close - 1 && lines[i] !~ /,[[:space:]]*$/) {
-            print lines[i] ","
-            continue
-          }
-          if (i == users_close) {
-            print "    \"" user_id "\": " profile
-          }
-          print lines[i]
-        }
-      }
-    ' "$config_file" > "$tmp_file" || {
-      rm -f "$tmp_file"
-      log -p w -t Boot "skip new app auto-enable: existing config cannot append user=$user_id pkg=$package_name"
-      return 1
-    }
-
-    mv "$tmp_file" "$config_file" || {
-      rm -f "$tmp_file"
-      return 1
-    }
-    chmod 644 "$config_file" 2>/dev/null
-    return 0
+  if [ -e "$config_file" ]; then
+    cp "$config_file" "$tmp_file.original" || return 1
+    auto_redirect_json append "$user_id" "$tmp_file.original" '' "$profile_file" > "$tmp_file" || return 1
+    chmod 644 "$tmp_file" && cmp -s "$config_file" "$tmp_file.original" && mv -f "$tmp_file" "$config_file"
+  else
+    { printf '{"users":{"%s":' "$user_id"; cat "$profile_file"; printf '}}\n'; } > "$tmp_file" || return 1
+    # 用原子创建避免覆盖同一时间刚保存的规则。
+    chmod 644 "$tmp_file" && ln "$tmp_file" "$config_file"
   fi
+)
 
-  {
-    echo "{"
-    echo "  \"users\": {"
-    printf '    "%s": ' "$user_id"
-    cat "$profile_file"
-    echo ""
-    echo "  }"
-    echo "}"
-  } > "$tmp_file" || {
-    rm -f "$tmp_file"
-    return 1
-  }
-
-  mv "$tmp_file" "$config_file" || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  chmod 644 "$config_file" 2>/dev/null
-  return 0
-}
-
-write_template_enabled_app_config() {
+write_auto_enabled_app_config() (
   package_name="$1"
   user_id="$2"
   template_id=$(get_auto_enable_new_apps_template_id)
-  [ -n "$template_id" ] || return 1
-
-  profile_file="$LOGS_DIR/.auto_new_app_template_profile.$$"
-  if ! extract_template_user_profile "$template_id" "$user_id" > "$profile_file"; then
-    rm -f "$profile_file"
-    log -p w -t Boot "auto-enable template unavailable, fallback default: template=$template_id user=$user_id pkg=$package_name"
-    return 1
-  fi
-
-  if write_user_profile_app_config "$package_name" "$user_id" "$profile_file"; then
-    rm -f "$profile_file"
-    log -p i -t Boot "auto enable redirect with template: template=$template_id user=$user_id pkg=$package_name"
-    return 0
-  fi
-
-  rm -f "$profile_file"
-  return 1
-}
-
-write_default_enabled_app_config() {
-  package_name="$1"
-  user_id="$2"
-  config_file="$APPS_CONFIG_DIR/$package_name.json"
-  tmp_file="$config_file.tmp"
-
-  [ -n "$package_name" ] || return 1
-  [ -n "$user_id" ] || return 1
-  is_skipped_package "$package_name" && return 1
-  if [ -f "$config_file" ]; then
-    if grep -Eq "\"$user_id\"[[:space:]]*:[[:space:]]*\{" "$config_file" 2>/dev/null; then
+  profile_file=$(mktemp "$LOGS_DIR/.auto-redirect-profile.XXXXXX") || return 1
+  trap 'rm -f "$profile_file"' EXIT
+  if [ -n "$template_id" ]; then
+    if ! auto_redirect_json template "$user_id" "$CONFIG_DIR/templates.json" "$template_id" > "$profile_file"; then
+      log -p w -t Boot "skip new app auto-enable: template unavailable: template=$template_id user=$user_id pkg=$package_name"
       return 1
     fi
-
-    awk -v user_id="$user_id" '
-      {
-        lines[NR] = $0
-      }
-      END {
-        users_close = 0
-        for (i = NR - 1; i >= 1; i--) {
-          if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/ && lines[i + 1] ~ /^}[[:space:]]*$/) {
-            users_close = i
-            break
-          }
-        }
-        if (users_close <= 2) {
-          exit 1
-        }
-        for (i = 1; i <= NR; i++) {
-          if (i == users_close - 1 && lines[i] !~ /,[[:space:]]*$/) {
-            print lines[i] ","
-            continue
-          }
-          if (i == users_close) {
-            print "    \"" user_id "\": {"
-            print "      \"enabled\": true"
-            print "    }"
-          }
-          print lines[i]
-        }
-      }
-    ' "$config_file" > "$tmp_file" || {
-      rm -f "$tmp_file"
-      log -p w -t Boot "skip new app auto-enable: existing config cannot append user=$user_id pkg=$package_name"
-      return 1
-    }
-
-    mv "$tmp_file" "$config_file" || {
-      rm -f "$tmp_file"
-      return 1
-    }
-    chmod 644 "$config_file" 2>/dev/null
-    return 0
+  else
+    printf '{"enabled":true}\n' > "$profile_file" || return 1
   fi
-
-  cat > "$tmp_file" <<EOF
-{
-  "users": {
-    "$user_id": {
-      "enabled": true
-    }
-  }
-}
-EOF
-  mv "$tmp_file" "$config_file" || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  chmod 644 "$config_file" 2>/dev/null
-  return 0
-}
-
-write_auto_enabled_app_config() {
-  package_name="$1"
-  user_id="$2"
-  write_template_enabled_app_config "$package_name" "$user_id" && return 0
-  write_default_enabled_app_config "$package_name" "$user_id"
-}
-
-sync_auto_new_apps_startup_state() {
-  if ! is_package_query_ready; then
-    log -p w -t Boot "skip new app startup sync: package query unavailable"
-    return 0
-  fi
-
-  if ! is_auto_enable_new_apps_enabled || [ ! -s "$AUTO_NEW_APPS_BASELINE_FILE" ]; then
-    refresh_auto_new_apps_baseline
-  fi
-}
+  write_user_profile_app_config "$package_name" "$user_id" "$profile_file"
+)
 
 resolve_package_event_user_ids() {
   event_user_id="$1"
@@ -730,12 +401,6 @@ handle_auto_new_app_added_for_user() {
   is_safe_package_name "$package_name" || return 0
   is_skipped_package "$package_name" && return 0
 
-  if ! is_user_third_party_package_installed "$user_id" "$package_name"; then
-    log -p i -t Boot "skip new app auto-enable: not third-party user package user=$user_id pkg=$package_name"
-    update_auto_new_apps_baseline_entry "$user_id" "$package_name" >/dev/null 2>&1 || true
-    return 0
-  fi
-
   signature=$(get_package_install_signature "$package_name")
   if auto_new_apps_baseline_has_entry "$user_id" "$package_name" "$signature"; then
     log -p i -t Boot "skip new app auto-enable: baseline already has user=$user_id pkg=$package_name"
@@ -753,54 +418,25 @@ handle_auto_new_app_added_for_user() {
 }
 
 handle_package_added_event() {
-  event_user_id="$1"
-  package_name="$2"
-  replacing="$3"
+  local event_user_id="$1" package_name="$2" replacing="$3" uid="$4" changed_file
 
-  # 等待 PMS 状态稳定；PackageEventReceiver 也会延迟发送重复事件，
-  # 即使只读取到一行，此等待也能保证直接消费文件时的稳定性。
-  sleep 2
+  # UID 索引仍由原有包事件维护，不触发任何新挂载操作。
   refresh_uid_map force
+  [ "$replacing" = "0" ] || return 0
+  is_valid_user_id "$event_user_id" || return 0
+  case "$uid" in ''|*[!0-9]*) return 0 ;; esac
+  is_skipped_package "$package_name" && return 0
+  is_auto_enable_new_apps_enabled || {
+    update_auto_new_apps_baseline_entry "$event_user_id" "$package_name" >/dev/null 2>&1
+    return 0
+  }
+  # 只处理事件所属用户；同时核对包管理器返回的实际第三方 UID。
+  cmd package list packages --user "$event_user_id" -3 -U "$package_name" 2>/dev/null |
+    grep -Fqx "package:$package_name uid:$uid" || return 0
 
   changed_file="$LOGS_DIR/.new_app_config_packages.tmp"
-  : > "$changed_file"
-
-  # 卸载流程会把配置置回 disabled 并留标记（文件保留以免丢用户自定义规则）。
-  # 重装时先恢复这类配置，否则 auto-enable 会因「profile 已存在」跳过写入，
-  # 开关永远停在关闭态——这正是「卸载重装后不自动开启」的根因。
-  if restore_uninstall_disabled_config "$package_name"; then
-    echo "$package_name" >> "$changed_file"
-  fi
-
-  user_ids=$(resolve_package_event_user_ids "$event_user_id" "$package_name")
-  if [ -z "$user_ids" ]; then
-    log -p w -t Boot "skip package added event: no user resolved pkg=$package_name"
-    rm -f "$changed_file"
-    return 0
-  fi
-
-  for user_id in $user_ids; do
-    if [ "$replacing" = "1" ]; then
-      update_auto_new_apps_baseline_entry "$user_id" "$package_name" >/dev/null 2>&1 || true
-      continue
-    fi
-
-    if ! is_auto_enable_new_apps_enabled; then
-      update_auto_new_apps_baseline_entry "$user_id" "$package_name" >/dev/null 2>&1 || true
-      continue
-    fi
-
-    if [ ! -s "$AUTO_NEW_APPS_BASELINE_FILE" ]; then
-      refresh_auto_new_apps_baseline || {
-        log -p w -t Boot "skip new app auto-enable: baseline unavailable"
-        continue
-      }
-      remove_auto_new_apps_baseline_entry "$user_id" "$package_name" >/dev/null 2>&1 || true
-    fi
-
-    handle_auto_new_app_added_for_user "$user_id" "$package_name" "$changed_file"
-  done
-
+  : > "$changed_file" || return 1
+  handle_auto_new_app_added_for_user "$event_user_id" "$package_name" "$changed_file"
   log_hot_reload_packages_from_file "$changed_file" "new-app-auto-enable"
   rm -f "$changed_file"
 }
@@ -848,7 +484,7 @@ EOF
 
   case "$event_action" in
     added)
-      handle_package_added_event "$event_user_id" "$event_package_name" "$event_replacing"
+      handle_package_added_event "$event_user_id" "$event_package_name" "$event_replacing" "$event_uid"
       ;;
     replaced)
       handle_package_replaced_event "$event_user_id" "$event_package_name"
@@ -860,7 +496,7 @@ EOF
 }
 
 process_package_event_log_delta() {
-  ensure_log_file "$PACKAGE_EVENT_LOG_FILE"
+  ensure_log_file "$PACKAGE_EVENT_LOG_FILE" || return 1
   size=$(get_file_size "$PACKAGE_EVENT_LOG_FILE")
   offset=$(cat "$PACKAGE_EVENT_OFFSET_FILE" 2>/dev/null)
   offset=${offset:-}
@@ -915,7 +551,7 @@ get_package_install_state() {
       echo "unknown"
       return 0
     fi
-    echo "$package_lines" | grep -qx "package:$package_name" && {
+    echo "$package_lines" | grep -Fqx "package:$package_name" && {
       echo "installed"
       return 0
     }
@@ -940,33 +576,6 @@ disable_package_config() {
     return 1
   }
   chmod 644 "$config_file" 2>/dev/null
-  # 卸载禁用标记：配置文件保留（用户自定义规则不丢），但重装时需要据此区分
-  # 「卸载流程关的」与「用户手工关的」——前者在 added 事件时恢复 enabled，
-  # 后者保持 disabled 不受打扰。只有卸载流程会产生这个标记（唯一调用点）。
-  : > "$config_file.uninstall_disabled"
-  return 0
-}
-
-restore_uninstall_disabled_config() {
-  package_name="$1"
-  config_file="$APPS_CONFIG_DIR/$package_name.json"
-  marker_file="$config_file.uninstall_disabled"
-  [ -f "$marker_file" ] || return 1
-  rm -f "$marker_file"
-  [ -f "$config_file" ] || return 1
-  grep -Eq '"enabled"[[:space:]]*:[[:space:]]*false' "$config_file" 2>/dev/null || return 0
-
-  tmp_file="$config_file.tmp"
-  sed 's/"enabled"[[:space:]]*:[[:space:]]*false/"enabled": true/g' "$config_file" > "$tmp_file" 2>/dev/null || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  mv "$tmp_file" "$config_file" || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  chmod 644 "$config_file" 2>/dev/null
-  log -p i -t Boot "restored config disabled by uninstall: pkg=$package_name"
   return 0
 }
 
@@ -1165,37 +774,13 @@ handle_config_changes() {
 
 # 包事件慢路径：只在「长周期自愈复查」或「receiver 不可用」时执行。
 #
-# 此前这段工作放在 5 秒一轮的主循环里无条件执行，等于长期每秒 fork/exec 十几次
-# （awk/grep/tr/sed/kill…）并 1 Hz 唤醒 CPU，是整机空闲期最重的一处常驻开销。
-# 现在只在 inotifyd 超时（就绪时默认 60 秒一次）或 receiver 缺失时才会走到这里。
 package_event_slow_path() {
-  # 非 force 的 UID 映射对账自带 60 秒节流：保证「完全没有文件事件」时清单也能在
-  # 一个节拍内自愈，不依赖安装/配置事件。
   refresh_uid_map
-  if ! is_auto_new_apps_package_poll_eligible; then
-    return 0
-  fi
-  if [ "${AUTO_NEW_APPS_PACKAGE_POLL_REQUIRE_INTERACTIVE:-0}" = "1" ] &&
-    ! is_device_interactive_for_package_poll; then
-    return 0
-  fi
-  log -p i -t Boot "run new app package poll fallback: default receiver not ready"
-  poll_auto_new_apps_from_package_list
 }
 
-# 评估本轮等待预算：receiver 就绪（正常情形）时只做长周期自愈；未就绪时才需要
-# 兜底轮询。兜底轮询的成本是每次 `cmd package list` 一次 binder 往返（system_server
-# 侧要枚举全部包），2 秒一次的代价远高于「新装应用晚几秒被自动开启」，因此
-# 未就绪时取 10 秒：仍保证开机/装应用后一个节拍内自动开启。
-# 同时记录绝对截止时刻（uptime）：LOGS_DIR 里 running/media/debug 等诊断日志的
-# 写入也会唤醒监听，若每次唤醒都把 read 超时重新计满，持续的诊断采样会让自愈
-# 周期永远不到。截止时刻只在真正超时后重新评估，不被无关事件重置。
+# 安装只依赖包事件；超时用于补读日志和对账 UID 映射。
 compute_package_event_wait_budget() {
-  if is_package_event_receiver_ready; then
-    event_wait_budget="${PACKAGE_EVENT_IDLE_WAIT_SECONDS:-1800}"
-  else
-    event_wait_budget="${PACKAGE_EVENT_FALLBACK_WAIT_SECONDS:-10}"
-  fi
+  event_wait_budget="${PACKAGE_EVENT_IDLE_WAIT_SECONDS:-1800}"
   deadline_now=$(get_uptime_seconds)
   case "$deadline_now" in
     ''|*[!0-9]*) event_wait_deadline=0 ;;
@@ -1213,7 +798,6 @@ start_package_event_collector() {
   (
     mkdir -p "$APPS_CONFIG_DIR"
     ensure_log_file "$PACKAGE_EVENT_LOG_FILE"
-    sync_auto_new_apps_startup_state
     sync_uninstalled_app_configs
 
     # 事件驱动：整个生命周期只建一次 FIFO，主循环阻塞在 `read -t` 上，由 inotifyd
@@ -1244,7 +828,7 @@ start_package_event_collector() {
       while true; do
         package_event_slow_path
         process_package_event_log_delta
-        sleep "${PACKAGE_EVENT_COLLECTOR_SLEEP_SECONDS:-2}"
+        sleep "${PACKAGE_EVENT_COLLECTOR_SLEEP_SECONDS:-60}"
       done
     fi
 
@@ -1252,6 +836,7 @@ start_package_event_collector() {
       # w=写入关闭 c=内容修改 m=新建 d=删除 n=移入
       inotifyd - "$LOGS_DIR":wcmdn >&3 2>/dev/null &
       watcher_pid="$!"
+      process_package_event_log_delta
 
       # 等待预算与绝对截止时刻：见 compute_package_event_wait_budget。
       compute_package_event_wait_budget

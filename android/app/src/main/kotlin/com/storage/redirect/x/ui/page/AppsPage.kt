@@ -1,7 +1,5 @@
 package com.storage.redirect.x.ui.page
 
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -17,7 +15,6 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -25,6 +22,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -36,6 +34,7 @@ import com.storage.redirect.x.data.cache.AppPreferences
 import com.storage.redirect.x.data.model.AppInfo
 import com.storage.redirect.x.data.model.RedirectConfig
 import com.storage.redirect.x.data.model.RedirectTemplate
+import com.storage.redirect.x.data.provider.AppListProvider
 import com.storage.redirect.x.data.repository.ConfigRepository
 import com.storage.redirect.x.data.repository.SharedUidRepository
 import com.storage.redirect.x.data.repository.TemplateApplyMode
@@ -43,14 +42,16 @@ import com.storage.redirect.x.data.repository.TemplateRepository
 import com.storage.redirect.x.data.service.RootService
 import com.storage.redirect.x.data.service.SystemUser
 import com.storage.redirect.x.util.Logger
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private enum class SortMode { NAME, INSTALL_TIME }
+
+// Each selection/refresh has a unique identity, even across A → B → A.
+private class AppListRequest(val userId: Int, val refresh: Boolean = false)
 
 private const val PREF_SHOW_SYSTEM_APPS = "apps_show_system"
 private const val PREF_REDIRECTED_FIRST = "apps_redirected_first"
@@ -61,7 +62,8 @@ internal data class AppsPageData(
     val isRefreshing: Boolean,
     val filteredApps: List<AppInfo>,
     val listState: LazyListState,
-    val icons: Map<String, Drawable>,
+    val appListProvider: AppListProvider,
+    val catalog: AppListProvider.Catalog?,
     val redirectedPackages: List<String>,
     val selectedApps: List<AppInfo>,
     val isBatchMode: Boolean,
@@ -119,10 +121,13 @@ internal fun AppIcon(
     modifier: Modifier = Modifier,
     placeholderColor: Color,
 ) {
-    if (drawable != null) {
-        val bitmap = remember(drawable) {
-            drawable.toBitmap(72, 72).asImageBitmap()
-        }
+    val bitmap = remember(drawable) { drawable?.toBitmap(72, 72)?.asImageBitmap() }
+    AppIconBitmap(bitmap, modifier, placeholderColor)
+}
+
+@Composable
+internal fun AppIconBitmap(bitmap: ImageBitmap?, modifier: Modifier, placeholderColor: Color) {
+    if (bitmap != null) {
         Image(
             bitmap = bitmap,
             contentDescription = null,
@@ -149,15 +154,23 @@ fun AppsPage(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val configRepo = remember { ConfigRepository() }
-    val sharedUidRepo = remember { SharedUidRepository() }
+    var sharedUidRepo by remember { mutableStateOf(SharedUidRepository()) }
     val templateRepo = remember { TemplateRepository() }
     val scope = rememberCoroutineScope()
 
-    var isLoading by remember { mutableStateOf(true) }
-    var isRefreshing by remember { mutableStateOf(false) }
-    val apps = remember { mutableStateListOf<AppInfo>() }
-    val icons = remember { mutableStateMapOf<String, Drawable>() }
-    var config by remember { mutableStateOf(RedirectConfig()) }
+    val appListProvider = remember(context) { AppListProvider(context) }
+    val callingUserId = appListProvider.callingUserId
+    val callingUser = remember(callingUserId) {
+        SystemUser(callingUserId, if (callingUserId == 0) "Owner" else "User $callingUserId")
+    }
+    var request by remember(callingUserId) { mutableStateOf(AppListRequest(callingUserId)) }
+    val activeRequest = request
+    var isCatalogLoading by remember { mutableStateOf(true) }
+    var catalog by remember { mutableStateOf<AppListProvider.Catalog?>(null) }
+    val activeCatalog = catalog
+    var configLoaded by remember { mutableStateOf(false) }
+    var config by remember { mutableStateOf(RedirectConfig(userId = callingUserId)) }
+    var usersRevision by remember { mutableIntStateOf(0) }
     var templates by remember { mutableStateOf(templateRepo.loadTemplates()) }
     val selectedAppsForBatch = remember { mutableStateListOf<AppInfo>() }
     var selectedTemplateForApply by remember { mutableStateOf<RedirectTemplate?>(null) }
@@ -183,8 +196,8 @@ fun AppsPage(
         mutableStateOf(runCatching { SortMode.valueOf(saved) }.getOrDefault(SortMode.NAME))
     }
 
-    var systemUsers by remember { mutableStateOf(listOf(SystemUser(0, "Owner"))) }
-    var currentUserIndex by remember { mutableIntStateOf(0) }
+    var systemUsers by remember(callingUser) { mutableStateOf(listOf(callingUser)) }
+    val currentUserIndex = systemUsers.indexOfFirst { it.id == activeRequest.userId }.coerceAtLeast(0)
     val showUserMenu = remember { mutableStateOf(false) }
     val showFilterMenu = remember { mutableStateOf(false) }
     val appListState = rememberLazyListState()
@@ -215,107 +228,100 @@ fun AppsPage(
         )
     }
 
-    // 下拉与按钮刷新保留现有列表，只有首次和切换条件时显示骨架
-    suspend fun loadApps(isSkeletonVisible: Boolean = true) {
+    fun selectUser(userId: Int) {
+        if (request.userId == userId || systemUsers.none { it.id == userId }) return
+        request = AppListRequest(userId)
+        isCatalogLoading = true
+        catalog = null
+        configLoaded = false
+        config = RedirectConfig(userId = userId)
+        sharedUidRepo = SharedUidRepository()
+        sharedUidPackageSet = emptySet()
+        selectedAppsForBatch.clear()
+        selectedTemplateForApply = null
+        pendingApplyMode = null
+        sharedPackagesForSelectedApp = emptyList()
+        showTemplatePicker.value = false
+        showApplyModeDialog.value = false
+        showSharedUidConfirmDialog.value = false
+        showRestoreRulesDialog.value = false
+    }
+
+    LaunchedEffect(usersRevision, appListProvider) {
+        val users = RootService.getSystemUsers() ?: return@LaunchedEffect
+        coroutineContext.ensureActive()
+        systemUsers = if (users.any { it.id == callingUserId }) users else (users + callingUser).sortedBy { it.id }
+        if (systemUsers.none { it.id == request.userId }) selectUser(callingUserId)
+    }
+
+    LaunchedEffect(activeRequest, appListProvider) {
         val startedAt = android.os.SystemClock.elapsedRealtime()
-        if (isSkeletonVisible) isLoading = true
-        val targetUserIndex = currentUserIndex
-        // 用户和共享 UID 的 Root 查询互不依赖
-        coroutineScope {
-            val usersDeferred = async { RootService.getSystemUsers() }
-            val sharedUidDeferred = async { sharedUidRepo.load() }
-            systemUsers = usersDeferred.await()
-            config = configRepo.load(systemUsers[targetUserIndex].id)
-            sharedUidDeferred.await()
-            sharedUidPackageSet = sharedUidRepo.allSharedUidPackages()
+        try {
+            val loaded = appListProvider.load(activeRequest.userId)
+            coroutineContext.ensureActive()
+            if (request !== activeRequest) return@LaunchedEffect
+            catalog = loaded
+            val installed = loaded.apps.mapTo(hashSetOf()) { it.packageName }
+            selectedAppsForBatch.removeAll { it.packageName !in installed }
+            Logger.debug("Apps loaded: count=${loaded.apps.size} user=${loaded.userId} " +
+                "elapsed_ms=${android.os.SystemClock.elapsedRealtime() - startedAt}")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.warn("Apps load failed for user ${activeRequest.userId}: ${e.message}")
+        } finally {
+            if (request === activeRequest && coroutineContext.isActive) isCatalogLoading = false
         }
-        templates = templateRepo.loadTemplates()
-
-        val pm = context.packageManager
-        val selfPackage = context.packageName
-        val targetUserId = systemUsers[targetUserIndex].id
-        val sortByInstallTime = sortMode == SortMode.INSTALL_TIME
-        val (appList, installedInfos) = withContext(Dispatchers.IO) {
-            // PackageManager 仅枚举调用方用户，其他用户通过 Root 查询
-            if (targetUserId != 0) {
-                listAppsForUser(targetUserId, selfPackage) to emptyList()
-            } else {
-                val rawList = pm.getInstalledApplications(PackageManager.GET_META_DATA)
-                    .filter { it.packageName != selfPackage }
-                val mapped = rawList.map { info ->
-                    // firstInstallTime 仅按安装时间排序时需要，避免逐包 binder 调用
-                    val installTime = if (sortByInstallTime) {
-                        try {
-                            pm.getPackageInfo(info.packageName, 0).firstInstallTime
-                        } catch (_: Exception) {
-                            0L
-                        }
-                    } else {
-                        0L
-                    }
-                    AppInfo(
-                        packageName = info.packageName,
-                        appName = info.loadLabel(pm).toString(),
-                        isSystemApp = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-                        firstInstallTime = installTime,
-                        userId = targetUserId,
-                    )
-                }.sortedBy { it.appName.lowercase() }
-                mapped to rawList
-            }
-        }
-
-        apps.clear()
-        apps.addAll(appList)
-        isLoading = false
-        Logger.debug(
-            "Apps loaded: count=${appList.size} user=$targetUserId " +
-                "sort=$sortMode elapsed_ms=${android.os.SystemClock.elapsedRealtime() - startedAt}",
-        )
-
-        for (batch in installedInfos.chunked(20)) {
-            val batchIcons = withContext(Dispatchers.IO) {
-                batch.associate { it.packageName to it.loadIcon(pm) }
-            }
-            icons.putAll(batchIcons)
-        }
+        if (request === activeRequest) appListState.scrollToItem(0)
     }
 
-    suspend fun reloadAppsAndBackToFirstRow() {
-        loadApps()
-        appListState.scrollToItem(0)
-    }
-
-    LaunchedEffect(Unit) {
-        loadApps()
-    }
-
-    LaunchedEffect(configVersion) {
-        if (configVersion > 0) {
-            config = configRepo.load(systemUsers[currentUserIndex].id)
+    LaunchedEffect(activeRequest, configVersion) {
+        val loadedConfig = configRepo.load(activeRequest.userId)
+        coroutineContext.ensureActive()
+        if (request === activeRequest) {
+            config = loadedConfig
+            configLoaded = true
             templates = templateRepo.loadTemplates()
         }
     }
 
-    fun reloadConfig(userIndex: Int) {
-        scope.launch {
-            currentUserIndex = userIndex
-            selectedAppsForBatch.clear()
-            icons.clear()
-            loadApps()
-            appListState.scrollToItem(0)
+    LaunchedEffect(activeRequest) {
+        // Use a request-local repository so a cancelled load cannot overwrite the active UID map.
+        val repo = SharedUidRepository()
+        if (repo.load() && request === activeRequest) {
+            coroutineContext.ensureActive()
+            sharedUidRepo = repo
+            sharedUidPackageSet = repo.allSharedUidPackages()
         }
     }
 
-    fun refreshApps() {
-        if (isRefreshing) return
-        searchQuery = ""
-        isRefreshing = true
-        scope.launch {
-            loadApps(isSkeletonVisible = false)
-            appListState.scrollToItem(0)
-            isRefreshing = false
+    var installTimes by remember(activeCatalog) { mutableStateOf<Map<String, Long>?>(null) }
+    LaunchedEffect(activeRequest, activeCatalog, sortMode, isCatalogLoading) {
+        if (activeCatalog == null || sortMode != SortMode.INSTALL_TIME || installTimes != null || isCatalogLoading) {
+            return@LaunchedEffect
         }
+        try {
+            val times = appListProvider.loadInstallTimes(activeCatalog)
+            coroutineContext.ensureActive()
+            if (request === activeRequest && catalog === activeCatalog && sortMode == SortMode.INSTALL_TIME) {
+                installTimes = times
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.warn("Install-time load failed for user ${activeRequest.userId}: ${e.message}")
+        }
+    }
+
+    val isLoading = !configLoaded || (activeCatalog == null && isCatalogLoading && !activeRequest.refresh)
+    val isRefreshing = activeRequest.refresh && isCatalogLoading
+
+    fun refreshApps() {
+        if (request.refresh && isCatalogLoading) return
+        searchQuery = ""
+        isCatalogLoading = true
+        request = AppListRequest(request.userId, refresh = true)
+        usersRevision++
     }
 
     fun saveConfigForTemplate(newConfig: RedirectConfig, affectedPackages: Set<String>, onSaved: (Boolean) -> Unit) {
@@ -324,7 +330,7 @@ fun AppsPage(
         pendingTemplateSaveJob?.cancel()
         pendingTemplateSaveJob = scope.launch {
             val saved = configRepo.saveAppConfigs(newConfig, affectedPackages)
-            if (!saved) {
+            if (!saved && config === newConfig) {
                 config = previousConfig
             }
             onSaved(saved)
@@ -422,32 +428,32 @@ fun AppsPage(
         }
     }
 
+    val redirected = remember(config.redirectApps) { config.redirectApps.toHashSet() }
     val filteredApps = remember(
-        apps.toList(),
+        activeCatalog,
+        configLoaded,
         searchQuery,
         showSystemApps,
         redirectedFirst,
         sortMode,
-        config.redirectApps,
+        redirected,
+        installTimes,
     ) {
-        var list = apps.toList()
-        if (!showSystemApps) {
-            // 已启用重定向的系统应用始终显示，避免隐藏后无法查看或关闭其配置
-            list = list.filterNot { it.isSystemApp && it.packageName !in config.redirectApps }
+        val apps = if (configLoaded) activeCatalog?.apps.orEmpty() else emptyList()
+        var list = apps.filter { app ->
+            // Keep configured system apps visible so their redirection can still be disabled.
+            (showSystemApps || !app.isSystemApp || app.packageName in redirected) &&
+                (searchQuery.isBlank() || app.appName.contains(searchQuery, ignoreCase = true) ||
+                    app.packageName.contains(searchQuery, ignoreCase = true))
         }
-        if (searchQuery.isNotBlank()) {
-            list = list.filter {
-                it.appName.contains(searchQuery, ignoreCase = true) ||
-                    it.packageName.contains(searchQuery, ignoreCase = true)
-            }
-        }
-        list = when (sortMode) {
-            SortMode.NAME -> list.sortedBy { it.appName.lowercase() }
-            SortMode.INSTALL_TIME -> list.sortedByDescending { it.firstInstallTime }
+        val times = installTimes
+        if (sortMode == SortMode.INSTALL_TIME && times != null) {
+            // Stable sort: missing timestamps and ties fall back to the catalog's name order.
+            list = list.sortedByDescending { times[it.packageName] ?: 0L }
         }
         if (redirectedFirst) {
-            val (redirected, others) = list.partition { config.redirectApps.contains(it.packageName) }
-            redirected + others
+            val (configured, others) = list.partition { it.packageName in redirected }
+            configured + others
         } else {
             list
         }
@@ -458,7 +464,8 @@ fun AppsPage(
         isRefreshing = isRefreshing,
         filteredApps = filteredApps,
         listState = appListState,
-        icons = icons,
+        appListProvider = appListProvider,
+        catalog = activeCatalog,
         redirectedPackages = config.redirectApps,
         selectedApps = selectedAppsForBatch,
         isBatchMode = isBatchSelectionMode,
@@ -486,16 +493,16 @@ fun AppsPage(
     val actions = AppsPageActions(
         onSearchChange = { searchQuery = it },
         onRefresh = { refreshApps() },
-        onUserSelected = { index ->
+        onUserSelected = { userId ->
             showUserMenu.value = false
-            if (index != currentUserIndex) reloadConfig(index)
+            selectUser(userId)
         },
         onSortByName = {
             showFilterMenu.value = false
             if (sortMode != SortMode.NAME) {
                 sortMode = SortMode.NAME
                 AppPreferences.put(PREF_SORT_MODE, SortMode.NAME.name)
-                scope.launch { reloadAppsAndBackToFirstRow() }
+                scope.launch { if (request === activeRequest) appListState.scrollToItem(0) }
             }
         },
         onSortByInstallTime = {
@@ -503,7 +510,7 @@ fun AppsPage(
             if (sortMode != SortMode.INSTALL_TIME) {
                 sortMode = SortMode.INSTALL_TIME
                 AppPreferences.put(PREF_SORT_MODE, SortMode.INSTALL_TIME.name)
-                scope.launch { reloadAppsAndBackToFirstRow() }
+                scope.launch { if (request === activeRequest) appListState.scrollToItem(0) }
             }
         },
         onToggleSystemApps = {
@@ -516,7 +523,8 @@ fun AppsPage(
             AppPreferences.put(PREF_REDIRECTED_FIRST, redirectedFirst)
             showFilterMenu.value = false
         },
-        onAppClick = { app ->
+        onAppClick = click@{ app ->
+            if (app.userId != request.userId || catalog !== activeCatalog || !configLoaded) return@click
             focusManager.clearFocus()
             if (isBatchSelectionMode) {
                 if (selectedAppsForBatch.any { it.packageName == app.packageName }) {
@@ -525,10 +533,11 @@ fun AppsPage(
                     selectedAppsForBatch.add(app)
                 }
             } else {
-                onAppClick(app.packageName, app.appName, systemUsers[currentUserIndex].id)
+                onAppClick(app.packageName, app.appName, app.userId)
             }
         },
-        onAppLongClick = { app ->
+        onAppLongClick = longClick@{ app ->
+            if (app.userId != request.userId || catalog !== activeCatalog || !configLoaded) return@longClick
             focusManager.clearFocus()
             if (selectedAppsForBatch.none { it.packageName == app.packageName }) {
                 selectedAppsForBatch.add(app)
@@ -581,30 +590,4 @@ fun AppsPage(
     )
 
     AppsPageMiuix(data = data, dialogs = dialogs, actions = actions)
-}
-
-// 包路径不能区分更新后的系统应用，系统标记按该用户的 PackageManager 结果查询
-private suspend fun listAppsForUser(userId: Int, selfPackage: String): List<AppInfo> {
-    val marker = "@@SRX_SYSTEM@@"
-    val result = RootService.runCommand(
-        "pm list packages -f --user $userId; echo '$marker'; pm list packages -s --user $userId",
-    )
-    if (!result.isSuccess) return emptyList()
-    val systemPackages = result.stdout.substringAfter(marker).lineSequence()
-        .map { it.removePrefix("package:").trim() }
-        .filter { it.isNotEmpty() }
-        .toHashSet()
-    return result.stdout.substringBefore(marker).lineSequence()
-        .mapNotNull { line ->
-            val packageName = line.substringAfterLast('=').trim()
-            if (packageName.isEmpty() || packageName == selfPackage) return@mapNotNull null
-            AppInfo(
-                packageName = packageName,
-                appName = packageName,
-                isSystemApp = packageName in systemPackages,
-                userId = userId,
-            )
-        }
-        .sortedBy { it.appName.lowercase() }
-        .toList()
 }
