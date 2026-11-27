@@ -4,18 +4,26 @@ import android.os.FileObserver;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 
 /** 通过 inotify 观察实际目录变化；调用方由 Provider 链路单独提供，不能在这里猜测。 */
 final class MonitorObserver {
   private static final int MAX_DIRECTORIES = 8192;
+  private static final long WRITE_COALESCE_MS = 1000;
+  private static final String[] EXCLUDED_ROOTS = {
+      "/data/media/0/Android/data", "/data/media/0/Android/obb",
+      "/data/media/0/.thumbnails",
+      "/data/media/0/.transforms", "/data/media/0/.trash"
+  };
   private static final int MASK = FileObserver.CREATE | FileObserver.CLOSE_WRITE | FileObserver.MOVED_FROM
       | FileObserver.MOVED_TO | FileObserver.DELETE | FileObserver.MODIFY;
   private final File root;
   private final BiConsumer<String, Integer> sink;
   private final ArrayList<FileObserver> observers = new ArrayList<>();
   private final AtomicBoolean rebuildScheduled = new AtomicBoolean();
+  private final ConcurrentHashMap<String, Long> lastWriteByPath = new ConcurrentHashMap<>();
 
   MonitorObserver(File root, BiConsumer<String, Integer> sink) {
     this.root = root;
@@ -46,6 +54,11 @@ final class MonitorObserver {
           if (name == null || name.isEmpty()) return;
           File path = new File(directory, name);
           int kind = event & FileObserver.ALL_EVENTS;
+          if ((kind & (FileObserver.CLOSE_WRITE | FileObserver.MODIFY)) != 0) {
+            long now = System.currentTimeMillis();
+            Long previous = lastWriteByPath.put(path.getAbsolutePath(), now);
+            if (previous != null && now - previous < WRITE_COALESCE_MS) return;
+          }
           sink.accept(path.getAbsolutePath(), kind);
           if ((event & (FileObserver.CREATE | FileObserver.MOVED_TO)) != 0 && path.isDirectory())
             scheduleRebuild();
@@ -66,8 +79,17 @@ final class MonitorObserver {
     }, "srx-monitor-watch-refresh").start();
   }
 
+  private static boolean excluded(File directory) {
+    String path = directory.getAbsolutePath();
+    for (String root : EXCLUDED_ROOTS) {
+      if (path.equals(root) || path.startsWith(root + File.separator)) return true;
+    }
+    String name = directory.getName();
+    return name.equalsIgnoreCase("cache") || name.equalsIgnoreCase("code_cache");
+  }
+
   private static void collect(File directory, List<File> output) {
-    if (output.size() >= MAX_DIRECTORIES || !directory.isDirectory()) return;
+    if (output.size() >= MAX_DIRECTORIES || !directory.isDirectory() || excluded(directory)) return;
     output.add(directory);
     File[] children = directory.listFiles(File::isDirectory);
     if (children == null) return;

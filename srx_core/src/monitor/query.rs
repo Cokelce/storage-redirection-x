@@ -190,7 +190,7 @@ pub fn rows(path: &Path, before: i64, after: i64, limit: usize) -> io::Result<Ve
                 result.push(json!({"version":2,"sequence":stmt.number(0),"time_ms":stmt.number(1),
                     "uid":stmt.number(2),"pid":stmt.number(3),"process":display_process,"caller":stmt.text(5),
                     "path":stmt.text(6),"operation":operation,"result":if flags&1!=0 || flags&32!=0{0}else{-1},
-                    "errno":status.abs(),"method":if op.starts_with("media_") || op.starts_with("download_"){"binder_uid"}else if op.starts_with("observed_"){"inotify"}else{"fuse_uid"},"confidence":"high",
+                    "errno":status.abs(),"method":if op.starts_with("media_") || op.starts_with("download_"){"binder_uid"}else if op.starts_with("observed_"){"inotify"}else{"fuse_uid"},"confidence":if op.starts_with("observed_"){"none"}else{"high"},
                     "extra":format!("op={op}|file_monitor_flags={flags}|native_status={status}")}));
             }
             101 => break,
