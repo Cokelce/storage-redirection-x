@@ -1,6 +1,7 @@
 package org.srx.monitor;
 
 import android.os.*;
+import android.os.FileObserver;
 import java.io.*;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.channels.FileLock;
@@ -22,6 +23,7 @@ public final class MonitorServer extends Binder {
   private final ArrayList<Pending> pendingEvents = new ArrayList<>();
   private final ConcurrentHashMap<Integer, Identity> identityByUid = new ConcurrentHashMap<>();
   private final ArrayList<MonitorConnection> connections = new ArrayList<>();
+  private final MonitorObserver observer;
   private MonitorDatabase store;
   private volatile boolean isEnabled = true;
   private long retention = MonitorProtocol.DEFAULT_RETENTION_SECONDS;
@@ -68,6 +70,7 @@ public final class MonitorServer extends Binder {
   private MonitorServer(File module) throws ReflectiveOperationException {
     this.module = module;
     packages = new MonitorPackages();
+    observer = new MonitorObserver(new File("/data/media/0"), this::recordObservedChange);
     HandlerThread thread = new HandlerThread("srx-monitor-store");
     thread.start();
     worker = new Handler(thread.getLooper());
@@ -80,6 +83,7 @@ public final class MonitorServer extends Binder {
         directory.setReadable(true, true);
         directory.setExecutable(true, true);
         store = new MonitorDatabase(new File(directory, "file_monitor.db"));
+        observer.start();
         tick.run();
         bridge.post(attach);
         info("root store ready; FUSE access events, 5s SQLite batches");
@@ -87,6 +91,31 @@ public final class MonitorServer extends Binder {
         error("start monitor store", error);
       }
     });
+  }
+
+  private void recordObservedChange(String rawPath, int event) {
+    if (!isEnabled) return;
+    String path = rawPath.replace("/data/media/0", "/storage/emulated/0");
+    String operation;
+    int flags = MonitorProtocol.SUCCESS;
+    if ((event & (FileObserver.CREATE | FileObserver.MOVED_TO)) != 0) {
+      operation = "observed_create";
+      flags |= MonitorProtocol.CREATE;
+    } else if ((event & (FileObserver.DELETE | FileObserver.MOVED_FROM)) != 0) {
+      operation = "observed_delete";
+    } else if ((event & (FileObserver.CLOSE_WRITE | FileObserver.MODIFY)) != 0) {
+      operation = "observed_write";
+    } else {
+      return;
+    }
+    synchronized (pendingEvents) {
+      if (pendingEvents.size() >= MAX_PENDING_EVENTS) {
+        lost.incrementAndGet();
+      } else {
+        pendingEvents.add(new Pending(System.currentTimeMillis(), -1, android.os.Process.myPid(),
+            "inotify", path, operation, 0, flags));
+      }
+    }
   }
 
   private Identity identity(int uid) {
@@ -242,6 +271,11 @@ public final class MonitorServer extends Binder {
     }
     ArrayList<MonitorRecord> records = new ArrayList<>(batch.size());
     for (Pending item : batch) {
+      if (item.uid == -1 && item.writer.equals("inotify")) {
+        records.add(new MonitorRecord(item.time, item.uid, item.pid, item.writer, "",
+            item.path, item.operation, item.status, item.flags));
+        continue;
+      }
       Identity who = identity(item.uid);
       if (!MonitorProtocol.acceptsActor(item.uid, who.packages))
         continue;

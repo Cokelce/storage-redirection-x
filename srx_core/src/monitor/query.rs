@@ -163,7 +163,7 @@ impl Drop for Prepared<'_> {
 pub fn rows(path: &Path, before: i64, after: i64, limit: usize) -> io::Result<Vec<Value>> {
     let api = Api::load()?;
     let connection = Connection::open(&api, path, 1)?;
-    let stmt=connection.statement(c"SELECT id,timestamp,uid,pid,writer,package,path,func,status,flags FROM records WHERE (?1=0 OR id<?1) AND id>?2 AND uid>=0 AND uid<100000 AND uid!=1000 AND (path='/storage/emulated/0' OR path LIKE '/storage/emulated/0/%') ORDER BY id DESC LIMIT ?3")?;
+    let stmt=connection.statement(c"SELECT id,timestamp,uid,pid,writer,package,path,func,status,flags FROM records WHERE (?1=0 OR id<?1) AND id>?2 AND (uid=-1 OR (uid>=0 AND uid<100000 AND uid!=1000)) AND (path='/storage/emulated/0' OR path LIKE '/storage/emulated/0/%') ORDER BY id DESC LIMIT ?3")?;
     stmt.bind(1, before)?;
     stmt.bind(2, after)?;
     stmt.bind(3, limit as i64)?;
@@ -174,19 +174,23 @@ pub fn rows(path: &Path, before: i64, after: i64, limit: usize) -> io::Result<Ve
                 let op = stmt.text(7);
                 let flags = stmt.number(9);
                 let status = stmt.number(8);
-                let operation = if op == "creat" || op.ends_with("insert") {
+                let process = stmt.text(4);
+                let display_process = if process == "inotify" { String::new() } else { process };
+                let operation = if op == "creat" || op.ends_with("insert") || op == "observed_create" {
                     "CREATE"
                 } else if op.ends_with("update") {
                     "UPDATE"
-                } else if op.ends_with("delete") {
+                } else if op.ends_with("delete") || op == "observed_delete" {
                     "DELETE"
+                } else if op == "observed_write" {
+                    "WRITE"
                 } else {
                     "OPEN"
                 };
                 result.push(json!({"version":2,"sequence":stmt.number(0),"time_ms":stmt.number(1),
-                    "uid":stmt.number(2),"pid":stmt.number(3),"process":stmt.text(4),"caller":stmt.text(5),
+                    "uid":stmt.number(2),"pid":stmt.number(3),"process":display_process,"caller":stmt.text(5),
                     "path":stmt.text(6),"operation":operation,"result":if flags&1!=0 || flags&32!=0{0}else{-1},
-                    "errno":status.abs(),"method":if op.starts_with("media_") || op.starts_with("download_"){"binder_uid"}else{"fuse_uid"},"confidence":"high",
+                    "errno":status.abs(),"method":if op.starts_with("media_") || op.starts_with("download_"){"binder_uid"}else if op.starts_with("observed_"){"inotify"}else{"fuse_uid"},"confidence":"high",
                     "extra":format!("op={op}|file_monitor_flags={flags}|native_status={status}")}));
             }
             101 => break,
