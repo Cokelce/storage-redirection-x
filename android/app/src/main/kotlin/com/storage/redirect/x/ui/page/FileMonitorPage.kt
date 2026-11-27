@@ -3,8 +3,11 @@ package com.storage.redirect.x.ui.page
 import android.graphics.drawable.Drawable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,12 +15,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -34,10 +43,14 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,12 +62,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.storage.redirect.x.R
-import top.yukonga.miuix.kmp.basic.DropdownDefaults
-import top.yukonga.miuix.kmp.basic.DropdownImpl
-import top.yukonga.miuix.kmp.basic.ListPopupColumn
-import top.yukonga.miuix.kmp.basic.PopupPositionProvider
-import top.yukonga.miuix.kmp.overlay.OverlayListPopup
-import com.storage.redirect.x.ui.component.TOP_BAR_POPUP_POSITION_PROVIDER
 import com.storage.redirect.x.data.model.FileMonitorEntry
 import com.storage.redirect.x.data.model.MonitorEventRole
 import com.storage.redirect.x.data.model.MonitorActionType
@@ -107,6 +114,7 @@ fun FileMonitorPage(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val showClear = rememberSaveable { mutableStateOf(false) }
     var showCaptureRules by rememberSaveable { mutableStateOf(false) }
+    var filtersExpanded by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(lifecycle, monitorViewModel) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -182,7 +190,10 @@ fun FileMonitorPage(
 
     val scrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
     // 有记录时搜索栏随顶栏固定，列表从两者下方滑过
-    val isSearchVisible = entries.isNotEmpty() || searchQuery.isNotBlank() || uiState.opTypeIndex != 0
+    val isSearchVisible = true
+    val showCleanupFilter = uiState.isBranch == true && mediaMissingDeleteCount > 0
+    val activeFilterCount = (if (uiState.opTypeIndex != 0) 1 else 0) +
+        (if (uiState.hideMediaMissingDeletes) 1 else 0) + (if (searchQuery.isNotBlank()) 1 else 0)
     SrxScaffold(
         modifier = Modifier.testTag("page_monitor"),
         topBar = {
@@ -208,38 +219,41 @@ fun FileMonitorPage(
                 if (isSearchVisible) {
                     Spacer(Modifier.height(PAGE_CONTENT_TOP_PADDING))
                     SearchBar(
-                            inputField = {
-                                InputField(
-                                    query = searchQuery,
-                                    onQueryChange = { monitorViewModel.updateSearchQuery(it) },
-                                    onSearch = {},
-                                    expanded = false,
-                                    onExpandedChange = {},
-                                    label = stringResource(R.string.file_monitor_search_hint),
-                                    trailingIcon = {
-                                        Row(
-                                            modifier = Modifier.padding(end = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            if (searchQuery.isNotEmpty()) {
-                                                IconButton(onClick = { monitorViewModel.updateSearchQuery("") }) {
-                                                    Icon(AppIcons.Close, contentDescription = stringResource(R.string.browser_clear_search))
-                                                }
-                                            }
-                                            MonitorFilterButton(
-                                                labels = filterLabels,
-                                                selectedIndex = uiState.opTypeIndex,
-                                                onSelect = monitorViewModel::updateOpTypeIndex,
-                                                onMenuStateChange = onMenuStateChange,
-                                            )
+                        inputField = {
+                            InputField(
+                                query = searchQuery,
+                                onQueryChange = { monitorViewModel.updateSearchQuery(it) },
+                                onSearch = {},
+                                expanded = false,
+                                onExpandedChange = {},
+                                label = stringResource(R.string.file_monitor_search_hint),
+                                trailingIcon = {
+                                    if (searchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { monitorViewModel.updateSearchQuery("") }) {
+                                            Icon(AppIcons.Close, contentDescription = stringResource(R.string.browser_clear_search))
                                         }
-                                    },
-                                )
-                            },
-                            onExpandedChange = {},
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {}
-                    Spacer(Modifier.height(10.dp))
+                                    }
+                                },
+                            )
+                        },
+                        onExpandedChange = {},
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {}
+                    Spacer(Modifier.height(6.dp))
+                    FilterSummaryStrip(
+                        selectedLabel = filterLabels[uiState.opTypeIndex],
+                        isAllSelected = uiState.opTypeIndex == 0,
+                        activeCount = activeFilterCount,
+                        hideCleanupFailures = uiState.hideMediaMissingDeletes,
+                        showCleanupFilter = showCleanupFilter,
+                        cleanupFailureCount = mediaMissingDeleteCount,
+                        onOpenCategories = {
+                            filtersExpanded = true
+                            onMenuStateChange(true)
+                        },
+                        onToggleCleanup = monitorViewModel::toggleMediaMissingDeletes,
+                    )
+                    Spacer(Modifier.height(6.dp))
                 }
             }
         },
@@ -252,7 +266,7 @@ fun FileMonitorPage(
                     .nestedScroll(scrollBehavior.nestedScrollConnection),
             ) {
                 Box(Modifier.padding(horizontal = PAGE_HORIZONTAL_PADDING)) {
-                    MonitorStatus(uiState, mediaMissingDeleteCount, monitorViewModel::toggleMediaMissingDeletes, isEmpty = true)
+                    MonitorStatus(uiState, isEmpty = true)
                 }
                 if (isLoading) {
                     Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
@@ -281,7 +295,7 @@ fun FileMonitorPage(
             ),
             verticalArrangement = Arrangement.spacedBy(PAGE_ITEM_GAP),
         ) {
-            item { MonitorStatus(uiState, mediaMissingDeleteCount, monitorViewModel::toggleMediaMissingDeletes) }
+            item { MonitorStatus(uiState) }
             items(filteredEntries, key = { it.recordKey }) { entry ->
                 MonitorEntryCard(entry, appNames[entry.displayPackage] ?: entry.displayPackage, appIcons[entry.displayPackage])
             }
@@ -289,6 +303,14 @@ fun FileMonitorPage(
                 item { MonitorLoadMore(uiState, monitorViewModel::loadMore) }
             }
         }
+    }
+    if (filtersExpanded) {
+        FilterOptionsDialog(
+            labels = filterLabels,
+            selectedIndex = uiState.opTypeIndex,
+            onSelectCategory = { monitorViewModel.updateOpTypeIndex(it) },
+            onDismiss = { filtersExpanded = false; onMenuStateChange(false) },
+        )
     }
     WindowDialog(
         show = showClear.value,
@@ -307,50 +329,160 @@ fun FileMonitorPage(
 }
 
 @Composable
-private fun MonitorFilterButton(
-    labels: List<String>,
-    selectedIndex: Int,
-    onSelect: (Int) -> Unit,
-    onMenuStateChange: (Boolean) -> Unit,
+private fun FilterSummaryStrip(
+    selectedLabel: String,
+    isAllSelected: Boolean,
+    activeCount: Int,
+    hideCleanupFailures: Boolean,
+    showCleanupFilter: Boolean,
+    cleanupFailureCount: Int,
+    onOpenCategories: () -> Unit,
+    onToggleCleanup: () -> Unit,
 ) {
-    var isExpanded by remember { mutableStateOf(false) }
-    LaunchedEffect(isExpanded) {
-        onMenuStateChange(isExpanded)
+    val activeNames = buildList {
+        if (!isAllSelected) add(selectedLabel)
+        if (hideCleanupFailures) add(stringResource(R.string.file_monitor_cleanup_filter_name))
+        if (activeCount > 0 && isEmpty()) add(stringResource(R.string.file_monitor_filter_active_generic))
     }
-    Box {
-        IconButton(
-            onClick = { isExpanded = true },
-            modifier = Modifier.testTag("monitor_filter_button"),
-            holdDownState = isExpanded,
-        ) {
-            Icon(
-                imageVector = AppIcons.Filter,
-                contentDescription = stringResource(R.string.monitor_filter_description, labels[selectedIndex]),
-                tint = if (selectedIndex == 0) MiuixTheme.colorScheme.onSurfaceVariantSummary else MiuixTheme.colorScheme.primary,
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = PAGE_HORIZONTAL_PADDING),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        PillButton(
+            text = when {
+                activeCount == 0 -> stringResource(R.string.file_monitor_filter_category_action)
+                activeNames.size == 1 -> activeNames.first()
+                else -> activeNames.joinToString(" · ")
+            },
+            onClick = onOpenCategories,
+            modifier = Modifier.weight(1f).testTag("monitor_category_filter"),
+            colors = if (activeCount == 0) top.yukonga.miuix.kmp.basic.ButtonDefaults.textButtonColors()
+                else top.yukonga.miuix.kmp.basic.ButtonDefaults.textButtonColorsPrimary(),
+        )
+        if (showCleanupFilter || hideCleanupFailures) {
+            PillButton(
+                text = stringResource(
+                    if (hideCleanupFailures) R.string.file_monitor_cleanup_filter_on
+                    else R.string.file_monitor_cleanup_filter_off,
+                    cleanupFailureCount,
+                ),
+                onClick = onToggleCleanup,
+                modifier = Modifier.testTag("monitor_cleanup_filter"),
+                colors = if (hideCleanupFailures) top.yukonga.miuix.kmp.basic.ButtonDefaults.textButtonColorsPrimary()
+                    else top.yukonga.miuix.kmp.basic.ButtonDefaults.textButtonColors(),
             )
         }
-        OverlayListPopup(
-            show = isExpanded,
-            popupPositionProvider = TOP_BAR_POPUP_POSITION_PROVIDER,
-            alignment = PopupPositionProvider.Align.TopEnd,
-            onDismissRequest = { isExpanded = false },
+    }
+}
+
+
+@Composable
+private fun FilterOptionsDialog(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelectCategory: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    WindowDialog(
+        show = true,
+        title = stringResource(R.string.file_monitor_filter_title),
+        onDismissRequest = onDismiss,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(
+                modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.file_monitor_filter_category),
+                    style = MiuixTheme.textStyles.body2,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                MonitorCategoryGrid(labels, selectedIndex, onSelectCategory)
+            }
+            PillButton(
+                text = stringResource(R.string.common_ok),
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MonitorCategoryGrid(
+    labels: List<String>,
+    selectedIndex: Int,
+    onSelectCategory: (Int) -> Unit,
+) {
+    val density = LocalDensity.current
+    val textMeasurer = rememberTextMeasurer()
+    val labelStyle = MiuixTheme.textStyles.body2.copy(fontWeight = FontWeight.SemiBold)
+    val minCellWidth = labels.maxOf { label ->
+        val labelWidth = textMeasurer.measure(label, style = labelStyle).size.width
+        with(density) { labelWidth.toDp() }
+    } + 34.dp
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val columns = ((maxWidth + 8.dp) / (minCellWidth + 8.dp)).toInt().coerceIn(1, 3)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().selectableGroup().testTag("monitor_category_grid"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            maxItemsInEachRow = columns,
         ) {
-            ListPopupColumn {
-                labels.forEachIndexed { index, label ->
-                    DropdownImpl(
-                        text = label,
-                        optionSize = labels.size,
-                        isSelected = index == selectedIndex,
-                        index = index,
-                        dropdownColors = DropdownDefaults.dropdownColors(),
-                        onSelectedIndexChange = {
-                            onSelect(it)
-                            isExpanded = false
-                        },
-                    )
-                }
+            labels.forEachIndexed { index, label ->
+                MonitorCategoryOption(
+                    label = label,
+                    isSelected = index == selectedIndex,
+                    onClick = { onSelectCategory(index) },
+                    modifier = Modifier.weight(1f).testTag("monitor_category_$index"),
+                )
+            }
+            repeat((columns - labels.size % columns) % columns) {
+                Spacer(Modifier.weight(1f))
             }
         }
+    }
+}
+
+@Composable
+private fun MonitorCategoryOption(
+    label: String,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MiuixTheme.colorScheme
+    val shape = RoundedCornerShape(14.dp)
+    val accentColor = if (isSelected) colors.primary else colors.onSurface
+    Row(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(if (isSelected) colors.secondaryContainer else colors.surfaceContainer)
+            .border(1.dp, if (isSelected) colors.primary else colors.onSurface.copy(alpha = 0.08f), shape)
+            .selectable(selected = isSelected, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (isSelected) {
+            Icon(
+                imageVector = AppIcons.Check,
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = MiuixTheme.textStyles.body2,
+            color = accentColor,
+            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.weight(1f, fill = false),
+        )
     }
 }
 
@@ -412,24 +544,12 @@ private fun MonitorLoadMore(state: FileMonitorUiState, onLoadMore: () -> Unit) {
 }
 
 @Composable
-private fun MonitorStatus(
-    state: FileMonitorUiState,
-    mediaMissingDeleteCount: Int,
-    onToggleMediaMissingDeletes: () -> Unit,
-    isEmpty: Boolean = false,
-) {
+private fun MonitorStatus(state: FileMonitorUiState, isEmpty: Boolean = false) {
     val colors = MiuixTheme.colorScheme
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (mediaMissingDeleteCount > 0 || state.hideMediaMissingDeletes) {
-            PillButton(
-                text = stringResource(
-                    if (state.hideMediaMissingDeletes) R.string.file_monitor_show_missing_media_deletes
-                    else R.string.file_monitor_hide_missing_media_deletes,
-                    mediaMissingDeleteCount,
-                ),
-                onClick = onToggleMediaMissingDeletes,
-                modifier = Modifier.testTag("monitor_toggle_missing_media_deletes"),
-            )
+        if (state.hideMediaMissingDeletes) {
+            Text(stringResource(R.string.file_monitor_hidden_media_deletes_status),
+                color = colors.onSurfaceVariantSummary)
         }
         if (state.loadedCount > 0) {
             Text(stringResource(R.string.file_monitor_loaded_count, state.loadedCount),

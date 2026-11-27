@@ -46,4 +46,14 @@
     <string name="file_monitor_unknown_with_executor">调用方未知 · %1$s 执行</string>
     <string name="file_monitor_hide_missing_media_deletes">隐藏媒体服务清理失败（%1$d 条）</string>
     <string name="file_monitor_show_missing_media_deletes">显示媒体服务清理失败（%1$d 条）</string>
+    <string name="file_monitor_hidden_media_deletes_status">筛选已隐藏媒体服务清理失败记录</string>
+    <string name="file_monitor_filter_title">监控筛选</string>
+    <string name="file_monitor_filter_category">操作分类</string>
+    <string name="file_monitor_filter_cleanup_hint">这些是调用方未知的媒体服务清理失败记录；原始日志仍保留。</string>
+    <string name="file_monitor_active_filter_count">已启用 %1$d 项筛选</string>
+    <string name="file_monitor_filter_category_action">操作分类</string>
+    <string name="file_monitor_filter_active_generic">已启用筛选</string>
+    <string name="file_monitor_cleanup_filter_name">媒体清理失败</string>
+    <string name="file_monitor_cleanup_filter_on">已隐藏媒体清理（%1$d）</string>
+    <string name="file_monitor_cleanup_filter_off">隐藏媒体清理（%1$d）</string>
 </resources>

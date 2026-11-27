@@ -46,4 +46,14 @@
     <string name="file_monitor_unknown_with_executor">Unknown caller · Executor %1$s</string>
     <string name="file_monitor_hide_missing_media_deletes">Hide failed MediaProvider cleanup (%1$d)</string>
     <string name="file_monitor_show_missing_media_deletes">Show failed MediaProvider cleanup (%1$d)</string>
+    <string name="file_monitor_hidden_media_deletes_status">Media-service cleanup hidden by filter</string>
+    <string name="file_monitor_filter_title">Monitor filters</string>
+    <string name="file_monitor_filter_category">Operation category</string>
+    <string name="file_monitor_filter_cleanup_hint">These are failed MediaProvider cleanup attempts with unknown callers. The raw log remains available.</string>
+    <string name="file_monitor_active_filter_count">%1$d filters active</string>
+    <string name="file_monitor_filter_category_action">Operation category</string>
+    <string name="file_monitor_filter_active_generic">Filters active</string>
+    <string name="file_monitor_cleanup_filter_name">Media cleanup failures</string>
+    <string name="file_monitor_cleanup_filter_on">Media cleanup hidden (%1$d)</string>
+    <string name="file_monitor_cleanup_filter_off">Hide media cleanup (%1$d)</string>
 </resources>
