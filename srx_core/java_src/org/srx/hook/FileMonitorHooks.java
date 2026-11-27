@@ -354,11 +354,18 @@ public final class FileMonitorHooks extends Hooker {
       return callBackup(args);
     INSIDE_PROVIDER.set(true);
     try {
-      for (String path : paths((Uri) args[1], args, 2)) {
+      ArrayList<String> before = paths((Uri) args[1], args, 2);
+      for (String path : before) {
         if (isReadOnly(path, uid))
           return 0;
       }
-      return callBackup(args);
+      Object result = callBackup(args);
+      if (result instanceof Integer && ((Integer) result) > 0
+          && ((Integer) result) == before.size()) {
+        for (String path : before)
+          emit(uid, path, "media_delete", 0);
+      }
+      return result;
     } finally {
       INSIDE_PROVIDER.set(false);
     }
